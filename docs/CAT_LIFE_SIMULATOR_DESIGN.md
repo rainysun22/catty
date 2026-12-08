@@ -364,67 +364,150 @@ pub enum Basis {
 
 ### 4.2 能量与饥饿
 
-#### 状态变量
+#### 4.2.1 两条独立账本（质量 / 能量）
+
+本节把消化过程拆成**质量账本**与**能量账本**两条互不混用的账：
+
+| 账本 | 单位 | 记账对象 | 关键常量 |
+| --- | --- | --- | --- |
+| **质量账本** | DME 克（干物质当量） | 胃、肠道、吸收、粪便 | `WATER_FRACTION[k]`、`DIGESTIBILITY_MASS[k]` |
+| **能量账本** | ME kcal（代谢能） | 摄入、吸收、代谢消耗、储备 | `ME_KCAL_PER_G_AS_FED[k]` |
+
+**本轮修正的关键点（v0.2 的错误）**：v0.2 把 `DIGESTIBILITY` 乘进了能量吸收，**同时**又用 MER（本身已是代谢能需求）作为消耗基准，导致消化率被重复计算——稳态下猫需要 237.6/0.85 ≈ 280 kcal/天（≈74 g 干粮），系统性高估需求。
+
+**修正后的口径**：
+- 商业粮标签上的能量值**已是代谢能（ME）**，即已扣除粪便能量损失；因此**能量账本不再乘消化率**。
+- `DIGESTIBILITY_MASS` **只作用于质量账本**（决定粪便质量），不作用于能量账本。
+- 能量密度换算：`ME_KCAL_PER_G_DME[k] = ME_KCAL_PER_G_AS_FED[k] / (1 - WATER_FRACTION[k])`。
+
+#### 4.2.2 状态变量
 
 | 变量 | 单位 | 范围 | 含义 |
 | --- | --- | --- | --- |
-| `stomach_dme_g` | g（干物质当量） | 0–60 | 胃内食物量 |
-| `gut_dme_g` | g DME | 0–120 | 小肠+大肠内容物 |
-| `energy_reserve_kcal` | kcal | 0–2000 | 可动用能量储备（体脂+肝糖原抽象量） |
+| `stomach[k]` | g DME | 每类 0–`STOMACH_CAP_DME_G` | 胃内各食物种类的干物质量（**按种类分桶**） |
+| `gut[k]` | g DME | 每类 0–120 | 肠道内各食物种类的干物质量 |
+| `stomach_dme_total()` | g DME | 0–`STOMACH_CAP_DME_G` | 派生量（各桶求和），**不单独存储** |
+| `gut_dme_total()` | g DME | 派生 | 同上 |
+| `energy_reserve_kcal` | kcal | 0–2000 | 可动用能量储备 |
 | `body_mass_kg` | kg | 2.0–8.0 | 体重（由储备变化推导） |
 | `body_condition` | 1–9 | 1–9 | 体况评分（储备的映射） |
 | `last_meal_at` | SimTime | — | 上次进食时间 |
 
-#### 方程（单位已标注）
+**为什么按种类分桶**：不同食物的能量密度、含水量、消化率不同。分桶后，胃排空与肠道推进对各桶使用**同一速率常数**（排空速率由总质量决定，见下），而吸收与粪便生成使用**各桶自己的常量**，因此混合食物的能量密度、含水量与消化率被精确保留，不存在"隐式状态转移"。
+
+#### 4.2.3 方程（逐桶，k = 食物种类）
 
 ```text
-进食（as-fed → DME → kcal）:
-  eaten_as_fed_g      = ingest_rate_as_fed(kind) * dt            # g/s
-  stomach_dme_g      += eaten_as_fed_g * (1 - water_fraction(kind))
-  intake_kcal        += eaten_as_fed_g * kcal_per_g_as_fed(kind)
+进食（碗 → 胃）:
+  eaten_as_fed_g[k]  = ingest_rate_as_fed[k] * dt                      # g/s
+  stomach[k]        += eaten_as_fed_g[k] * (1 - WATER_FRACTION[k])     # 质量账本
+  me_in_kcal        += eaten_as_fed_g[k] * ME_KCAL_PER_G_AS_FED[k]     # 能量账本
+  food_water_ml     += eaten_as_fed_g[k] * WATER_FRACTION[k]           # 交给 §4.3
 
-胃排空（一阶）:
-  k_empty = ln2 / GASTRIC_HALF_TIME_H / 3600                     # 1/s
-  stomach(t+dt) = stomach(t) * exp(-k_empty * dt)
+胃排空（解析解，所有桶同一速率）:
+  k_e = ln2 / (GASTRIC_HALF_TIME_H * 3600)                             # 1/s
+  stomach[k](t+dt) = stomach[k](t) * exp(-k_e * dt)
 
-肠道推进（一阶串联）:
-  k_transit = ln2 / TRANSIT_HALF_TIME_H / 3600
-  gut(t+dt) 用两室解析解或 ≤60 s 子步长推进（禁止欧拉大步长）
+肠道推进（两室解析解；k_e ≈ k_t 时退化为 t*k*exp(-k*dt)，实现必须处理该奇点）:
+  k_t = ln2 / (TRANSIT_HALF_TIME_H * 3600)
+  gut[k](t+dt) = gut[k](t) * exp(-k_t*dt)
+               + stomach[k](t) * (k_e / (k_t - k_e)) * (exp(-k_e*dt) - exp(-k_t*dt))
 
-吸收:
-  outflow_dme_g = gut(t) - gut(t+dt)
-  absorbed_kcal = outflow_dme_g * kcal_per_g_dme(kind) * DIGESTIBILITY
+肠道流出（质量）:
+  outflow[k] = gut[k](t) - gut[k](t+dt) + inflow[k]     # inflow[k] 即本步从胃进入肠道的量
+
+吸收与粪便（质量账本）:
+  absorbed_dme[k] = outflow[k] * DIGESTIBILITY_MASS[k]
+  fecal_dme[k]    = outflow[k] * (1 - DIGESTIBILITY_MASS[k])   # → 结肠（§4.5）
+
+吸收（能量账本，不乘消化率）:
+  me_absorbed_kcal = Σ_k outflow[k] * ME_KCAL_PER_G_DME[k]
 
 代谢:
-  RER = 70 * body_mass_kg^0.75                                   # kcal/day
-  MER = RER * mer_factor(life_stage, neutered, body_condition)     # kcal/day
-  burn_kcal = MER / 86400 * activity_mult(behavior) * dt          # kcal
+  RER = RER_COEFF * body_mass_kg^0.75                                # kcal/day
+  MER = RER * mer_factor(life_stage, neutered, body_condition)        # kcal/day
+  burn_kcal = MER / 86400 * activity_mult(behavior) * dt_sim          # kcal
 
 储备与体重:
-  energy_reserve_kcal += absorbed_kcal - burn_kcal
-  body_mass_kg = mass_at_reserve_ref + (energy_reserve_kcal - RESERVE_REF) / KCAL_PER_KG_FAT
+  energy_reserve_kcal += me_absorbed_kcal - burn_kcal
+  body_mass_kg = MASS_AT_RESERVE_REF + (energy_reserve_kcal - RESERVE_REF) / KCAL_PER_KG_FAT
 ```
 
-**能量守恒（必须作为不变量测试，§4.12）**：
-`intake_kcal = absorbed_kcal + (未吸收部分) ；absorbed_kcal - burn_kcal = Δreserve`，误差 < 1e-3 kcal。
+**活动代谢倍数** `activity_mult`：睡眠 0.8 / 静坐 1.0 / 行走 1.5 / 奔跑玩耍 3.0【假设】。
 
-**依据与不确定性**：
-- MER 系数取自 Merck Veterinary Manual（未绝育 1.4 / 已绝育 1.2 / 易胖 1.0 / 幼猫 2.5）【指南，已核实】。
-- RER = 70 × BW^0.75 为兽医营养学通用公式，本次**未取得权威原文**【经验/待核实】。
-- **每日进食次数存在文献分歧**（ISFM/AAFP 2018 主张少量多餐；Sadek 等 2018 试验发现每日 1 餐更满足）→ `MEAL_PATTERN` 做成可配置参数（§9.3）。
-- **新食物恐惧（neophobia）**存在（Hewson-Hughes 等 2016，仅二手报道）【二手】。
-- 干粮含水量有实测（6.3%，*Br J Nutr* 2011）；湿粮含水量与能量密度**未取得权威数值**【假设】。
-- 胃排空半衰期、肠道通过时间、消化率、活动代谢倍数为【假设】，用"每日总摄入"与"每日进食次数"两个回归指标校准。
-
-#### 饥饿信号（派生量，非状态）
+#### 4.2.4 守恒关系（必须作为不变量测试，§4.12）
 
 ```text
-stomach_emptiness = 1 - stomach_dme_g / SATIETY_DME_G
+质量守恒（逐桶，且对总和成立）:
+  Σ_k stomach[k] + Σ_k gut[k] + Σ_k absorbed_dme_cum[k] + Σ_k fecal_dme_cum[k]
+      == Σ_k intake_dme_cum[k]                                    # 误差 < 1e-4 g
+
+能量守恒:
+  me_in_cum == me_absorbed_cum + me_in_stomach_and_gut            # 误差 < 1e-3 kcal
+  Δenergy_reserve_kcal == me_absorbed_kcal - burn_kcal            # 误差 < 1e-3 kcal
+
+体重一致性:
+  Δbody_mass_kg * KCAL_PER_KG_FAT == Δenergy_reserve_kcal
+```
+
+**"未吸收物质"的唯一去向**：`fecal_dme[k]` 进入结肠（§4.5 的 `colon_g`），不再回到胃或肠道；粪便的**能量**不再单独记账（ME 标签值已扣除），因此不会与 MER 重复计算。
+
+#### 4.2.5 完整数值案例（4 kg 绝育成猫，单餐 15.6 g 干粮）
+
+**参数**：`body_mass_kg = 4.0`；`MER_FACTOR_NEUTERED = 1.2`；干粮 `WATER_FRACTION = 0.07`、`ME_KCAL_PER_G_AS_FED = 3.8`、`DIGESTIBILITY_MASS = 0.85`；`GASTRIC_HALF_TIME_H = 2.5`、`TRANSIT_HALF_TIME_H = 6.0`。
+
+**基础量**：
+- `RER = 70 × 4^0.75 = 197.99` kcal/day；`MER = 197.99 × 1.2 = 237.6` kcal/day = **9.90 kcal/h**
+- 一餐 15.6 g as-fed → DME = 15.6 × 0.93 = **14.51 g**；ME = 15.6 × 3.8 = **59.28 kcal**；食物水分 = 15.6 × 0.07 = **1.09 ml**
+- `k_e = ln2/2.5 = 0.2773 /h`；`k_t = ln2/6 = 0.1155 /h`；`ME_KCAL_PER_G_DME = 3.8/0.93 = 4.086`
+- 解析式：`stomach(t) = 14.51 × e^(−0.2773t)`；`gut(t) = 24.87 × (e^(−0.1155t) − e^(−0.2773t))`
+
+**时间过程**（单位：g DME；累计流出 = 已离开肠道的质量）：
+
+| t (h) | 胃 | 肠道 | 累计流出 | 合计（应 = 14.51） |
+| --- | --- | --- | --- | --- |
+| 1 | 10.99 | 3.31 | 0.20 | 14.50 |
+| 2 | 8.33 | 5.46 | 0.72 | 14.51 |
+| 4 | 4.79 | 7.46 | 2.26 | 14.51 |
+| 6 | 2.75 | 7.73 | 4.04 | 14.52 |
+| 8 | 1.58 | 7.17 | 5.77 | 14.52 |
+| 12 | 0.52 | 5.33 | 8.66 | 14.51 |
+| 24 | 0.02 | 1.52 | 12.97 | 14.51 |
+
+**t = 24 h 的结算**：
+- 吸收质量 = 12.97 × 0.85 = **11.02 g DME**
+- 粪便质量 = 12.97 × 0.15 = **1.95 g DME**（进入结肠）
+- 吸收能量 = 12.97 × 4.086 = **53.0 kcal**
+- 仍留在胃+肠道的能量 = (0.02 + 1.52) × 4.086 = **6.3 kcal**
+- 校验：53.0 + 6.3 = **59.3 kcal** = 摄入 ME ✓（能量守恒）
+
+**全天稳态（4 餐 × 15.6 g，每 6 h 一餐）**：
+- 摄入：62.4 g as-fed → DME **58.03 g**、ME **237.1 kcal**、食物水分 **4.37 ml**
+- 消耗（`activity_mult` 日均 1.0）：237.6 kcal
+- 24 h 吸收 ≈ 237.1 − 肠道残留（≈6–7 kcal）≈ **230 kcal** → Δ储备 ≈ **−7 kcal/天** → Δ体重 ≈ **−0.9 g/天**
+- 精确平衡点：摄入 **62.5 g/天**（= 237.6 / 3.8）时 Δ储备 ≈ 0，体重稳定
+- 粪便 DME/天 ≈ 58.03 × 0.15 = **8.70 g**（进入结肠，§4.5 决定排便次数）
+- **对照 v0.2 的错误口径**：若把消化率乘进能量吸收，稳态需求变为 237.6/0.85 = **279.5 kcal = 73.6 g 干粮/天**，系统性高估约 18%
+
+#### 4.2.6 依据与不确定性
+
+- MER 系数取自 Merck Veterinary Manual（未绝育 1.4 / 已绝育 1.2 / 易胖 1.0 / 幼猫 2.5）【指南，已核实】。
+- `RER_COEFF = 70`（RER = 70 × BW^0.75）为兽医营养学通用公式，本次**未取得权威原文**【经验/待核实】。
+- 干粮 `ME_KCAL_PER_G_AS_FED = 3.8` 取自常见标签区间【经验】；湿粮 `0.9` 与 `WATER_FRACTION = 0.78` **未取得权威数值**【假设】。
+- 干粮含水量有实测参考（6.3%，*Br J Nutr* 2011）【实测】。
+- **每日进食次数存在文献分歧**（ISFM/AAFP 2018 主张少量多餐；Sadek 等 2018 试验发现每日 1 餐更满足）→ `MEAL_PATTERN` 可配置（§9.3）。
+- **新食物恐惧（neophobia）**存在（Hewson-Hughes 等 2016，仅二手报道）【二手】。
+- `GASTRIC_HALF_TIME_H`、`TRANSIT_HALF_TIME_H`、`DIGESTIBILITY_MASS`、`activity_mult` 为【假设】，用"每日总摄入"与"每日进食次数"两个回归指标校准。
+
+#### 4.2.7 饥饿信号（派生量，非状态）
+
+```text
+stomach_emptiness = 1 - stomach_dme_total() / SATIETY_DME_G
 reserve_deficit   = clamp(1 - energy_reserve_kcal / RESERVE_NORMAL, 0, 1)
 hunger = clamp(0.75 * stomach_emptiness + 0.25 * reserve_deficit, 0, 1)
 ```
 
-#### 阈值与行为表现
+#### 4.2.8 阈值与行为表现
 
 | hunger | 紧迫度 | 行为表现（由效用曲线产生，非硬编码） |
 | --- | --- | --- |
@@ -434,55 +517,87 @@ hunger = clamp(0.75 * stomach_emptiness + 0.25 * reserve_deficit, 0, 1)
 | 0.75–0.90 | 高度 | 打断低承诺行为；进食后仍不满足会继续寻找；对主人发出叫声 |
 | > 0.90 | 危急 | 打断睡眠与玩耍；出现"讨食"行为；长期导致 `Malnutrition` |
 
-#### 用户照护的影响
+#### 4.2.9 用户照护的影响
 
-放置食物（种类、克数）→ 碗内食物增加 → 猫**可能**前往（取决于 hunger、距离、当前行为承诺、性格、食物新鲜度）。用户**不能**直接修改 `hunger` 或 `stomach_dme_g`。长期过量投喂 → `body_condition` 上升 → `Obesity` → 活动减少。
+放置食物（种类、克数）→ 碗内食物增加 → 猫**可能**前往（取决于 hunger、距离、当前行为承诺、性格、食物新鲜度）。用户**不能**直接修改 `hunger` 或胃/肠道内容物。长期过量投喂 → `body_condition` 上升 → `Obesity` → 活动减少。
 
 ### 4.3 水分与口渴
 
-#### 状态变量
+#### 4.3.1 状态变量与口径
 
 | 变量 | 单位 | 范围 | 含义 |
 | --- | --- | --- | --- |
-| `hydration_ml` | ml | 0–400 | 体内可动用水分（4 kg 猫正常约 250–300 ml 抽象量） |
+| `body_water_ml` | ml | 0.5×–1.1× 正常值 | **全身体水**（不是抽象"可用水"） |
+| `body_water_normal()` | ml | 派生 | = `BODY_WATER_ML_PER_KG × body_mass_kg`（600 ml/kg【假设】） |
 | `water_intake_today_ml` | ml | — | 当日总摄入（饮水 + 食物水分） |
 | `last_drink_at` | SimTime | — | |
 
-#### 方程
+**本轮修正**：v0.2 用 0–400 ml 的"抽象可用水"表示水合状态，与"脱水百分比"没有对应关系。本轮改为**全身体水**（`BODY_WATER_ML_PER_KG = 600`【假设】），使"脱水 5%/8%"这类临床口径可以直接表达。
+
+#### 4.3.2 收支账本（八项，全部显式）
 
 ```text
-摄入:
-  drink_ml        = drink_rate(kind) * dt                          # ml/s
-  food_water_ml   = eaten_as_fed_g * water_fraction(kind)          # 1 g 水 ≈ 1 ml
-  water_in_ml     = drink_ml + food_water_ml
+收入:
+  (1) drink_ml        = drink_rate * dt                              # 饮水（行为驱动）
+  (2) food_water_ml   = Σ_k eaten_as_fed_g[k] * WATER_FRACTION[k]    # 食物水分（来自 §4.2.3）
+  water_in_ml         = (1) + (2)
 
-流失:
-  insensible_ml   = INSENSIBLE_ML_PER_KG_DAY * body_mass_kg / 86400 * dt
-  urine_ml        = URINE_ML_PER_KG_DAY * kidney_factor(hydration) * body_mass_kg / 86400 * dt
-  fecal_water_ml  = 0.10 * water_in_ml                             # 粪便带水（近似）
-  water_out_ml    = insensible_ml + urine_ml + fecal_water_ml
+支出:
+  (3) insensible_ml   = INSENSIBLE_ML_PER_KG_DAY * body_mass_kg / 86400 * dt
+  (4) fecal_water_ml  = FECAL_WATER_FRACTION * water_in_ml           # 粪便带水（近似）
+  (5) urine_target_ml = water_in_ml - (3) - (4)                      # 维持体水恒定所需排出的量
+  (6) urine_ml        = clamp(urine_target_ml,
+                              URINE_MIN_ML_PER_KG_DAY * mass / 86400 * dt,
+                              URINE_MAX_ML_PER_KG_DAY * mass / 86400 * dt)
 
 状态:
-  hydration_ml   += water_in_ml - water_out_ml
-  bladder_ml     += urine_ml                                       # 尿液进入膀胱（§4.5）
+  (7) body_water_ml  += water_in_ml - (3) - (4) - (6)
+  (8) bladder_ml     += (6)                                           # 尿液进入膀胱（§4.5）
 ```
 
-**每日总水摄入目标（统一口径，全文档唯一）**：健康猫 **23–51 mL/kg/天**（含食物水分），目标区间 **42–51**；本项目默认目标 **45 mL/kg/天**（2026 *J Anim Sci* scoping review，DOI 10.1093/jas/skaf434）【实测/综述】。**§9、§22.4、§19 必须引用本节，不得另设数值。**
+**关键设计：尿液是"调节残差"**。肾脏的作用正是把多余水分排出、把不足时浓缩尿液，因此用 `clamp(收入 − 不感蒸发 − 粪水, 最小, 最大)` 建模：
 
-**依据与不确定性**：
-- 猫尿量 **10–20 mL/kg/天**（Merck Vet Manual）【指南】；本项目取中值 15。
+- **在调节范围内（正常健康条件）：体水恒定，不存在漂移**（可证明：Δ体水 ≡ 0）。
+- 收入不足以覆盖支出时，尿液降到 `URINE_MIN`（浓缩保水），体水下降 → 脱水（受 §19.6 封顶保护）。
+- 收入过多时，尿液升到 `URINE_MAX`，体水上升 → 受上限 clamp（1.1× 正常）保护，并记录"过量饮水"异常。
+
+**参数与文献口径**：
+- 正常尿量 **10–20 mL/kg/天**（Merck Vet Manual）【指南】→ `URINE_NOMINAL_ML_PER_KG_DAY = 15`，作为**回归护栏**（正常水合时尿量应落在 10–20）。
+- 调节边界 `URINE_MIN = 5`、`URINE_MAX = 30` mL/kg/天 为**【假设】**（猫的尿液浓缩能力与最大排泄能力），**超出正常带时必须在调试输出中标注**。
+- 每日总水摄入 **23–51 mL/kg/天**（含食物水分），目标区间 **42–51**；本项目默认目标 **45**（2026 *J Anim Sci* scoping review, DOI 10.1093/jas/skaf434）【实测/综述】。**§9、§22.4、§19 必须引用本节，不得另设数值。**
 - **水源类型（静水/流水）不影响群体摄入**（同综述 + *JFMS* 2019 交叉试验）【实测，否证通俗说法】→ `FLOWING_WATER_BONUS = 0`，仅保留个体偏好。
-- 猫渴觉驱动弱【经验/未取得权威原文】→ 口渴信号带滞后（见下）。
-- 不感蒸发比例、粪便带水比例、`kidney_factor` 曲线为【假设】。
+- `INSENSIBLE_ML_PER_KG_DAY = 20`、`FECAL_WATER_FRACTION = 0.10` 为【假设】。
+- 猫渴觉驱动弱【经验/未取得权威原文】→ 口渴信号带滞后。
 
-#### 口渴信号（派生量）
+#### 4.3.3 口渴信号（派生量）
 
 ```text
-deficit = (HYDRATION_NORMAL - hydration_ml) / HYDRATION_NORMAL
-thirst  = clamp((deficit - THIRST_LAG) / THIRST_SPAN, 0, 1)   # 缺失 < THIRST_LAG 时不产生口渴
+deficit_frac = (body_water_normal() - body_water_ml) / body_water_normal()
+thirst = clamp((deficit_frac - THIRST_LAG) / THIRST_SPAN, 0, 1)
+# THIRST_LAG = 0.02（体水缺失 < 2% 不产生口渴）；THIRST_SPAN = 0.06（缺失 8% 时口渴满值）
 ```
 
-#### 阈值与行为表现
+#### 4.3.4 数值推演（验证无无界漂移）
+
+**推演口径**：稳定状态下收入 = 支出；下表"净"= 收入 − (不感蒸发 + 粪水 + 尿液)。
+
+| 场景 | 体重 | 饮食 | 收入 (ml/kg/天) | 不感蒸发 | 粪水 | 尿液 | 净 | 结论 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 干粮 + 自由饮水 | 4.0 kg | 100% 干粮 | 45.0（饮水 43.9 + 食物 1.1） | 20.0 | 4.5 | 20.5 | **0** | 稳定，无漂移 |
+| 干粮 + 自由饮水 | 2.5 kg | 100% 干粮 | 45.0 | 20.0 | 4.5 | 20.5 | **0** | 与体重无关（全部按 kg 归一） |
+| 干粮 + 自由饮水 | 6.0 kg | 100% 干粮 | 45.0 | 20.0 | 4.5 | 20.5 | **0** | 同上 |
+| 湿粮 | 4.0 kg | 100% 湿粮 | 51.5（几乎全来自食物） | 20.0 | 5.15 | 26.4 | **0** | 尿量高于正常带（湿粮猫尿量较高，符合文献）；口渴≈0，几乎不饮水 |
+| 混合 | 4.0 kg | 50% ME 干 + 50% ME 湿 | 45.0（食物 26.3 + 饮水 18.7） | 20.0 | 4.5 | 20.5 | **0** | 稳定 |
+| **限水**（无水盆） | 4.0 kg | 100% 干粮 | 1.1（仅食物水分） | 20.0 | 0.11 | 5.0（下限） | **−24.0** | 体水每天下降 4%（24/600）；约 2 天达到 8% 脱水阈值 → `Dehydration` 触发，严重度封顶 0.85（§19.6） |
+| **过量饮水**（强制 80） | 4.0 kg | 100% 干粮 | 80.0 | 20.0 | 8.0 | 30.0（上限） | **+22.0** | 体水上升 → 1.1× 上限 clamp 生效 + 记录"过量饮水"异常；**无无界漂移** |
+
+**结论**：
+1. 正常健康条件（收入 23–51 ml/kg/天）下，**净值为 0，不存在漂移**（尿液在调节范围内吸收全部差额）。
+2. 异常条件下由 `URINE_MIN/MAX` 与体水上下限共同限幅，**不会出现无界上升或下降**。
+3. **v0.2 的隐患**：固定收入 180 ml/天 + 固定支出 158 ml/天 会产生 +22 ml/天 的无界上升；本轮通过"尿液作为调节残差"消除。
+4. 体重不影响平衡（所有项按 kg 归一；能量项按 kg^0.75 只影响食物量与食物水分占比）。
+
+#### 4.3.5 阈值与行为表现
 
 | thirst | 紧迫度 | 行为表现 |
 | --- | --- | --- |
@@ -551,9 +666,10 @@ thirst  = clamp((deficit - THIRST_LAG) / THIRST_SPAN, 0, 1)   # 缺失 < THIRST_
 #### 方程
 
 ```text
-尿液入膀胱:  bladder_ml += urine_ml（§4.3）
-粪便生成:    d(colon_g)/dt = fecal_rate(g/s)
-             fecal_rate = (摄入 DME * (1 - DIGESTIBILITY) + 毛发 + 菌群) / 24h
+尿液入膀胱:  bladder_ml += urine_ml（§4.3.2 第 (6) 项，已含调节上下限）
+粪便生成:    d(colon_g)/dt = fecal_dme_rate(g/s)
+             fecal_dme_rate = Σ_k fecal_dme[k]（来自 §4.2.3 的肠道流出未吸收部分）
+                             + 毛发 + 菌群（少量，【假设】）
 排尿紧迫:    urgency_urine  = clamp((bladder_ml - 0.5*CAP) / (0.5*CAP), 0, 1)
 排便紧迫:    urgency_feces  = clamp((colon_g - 0.4*CAP) / (0.6*CAP), 0, 1)
              且 ≥ 20 h 未排便时紧迫度上调【假设】
@@ -690,22 +806,27 @@ muscle_tone: 7 天滑动平均活动量 → 0..1
 | `MER_FACTOR_NEUTERED` | — | 1.2 | Merck Vet Manual | 已绝育成猫 | A | 体重变化回归 |
 | `MER_FACTOR_INTACT` | — | 1.4 | Merck Vet Manual | 未绝育成猫 | A | 同上 |
 | `MER_FACTOR_OBESE_PRONE` | — | 1.0 | Merck Vet Manual | 易胖个体 | A | 同上 |
-| `KCAL_PER_G_AS_FED`（dry） | kcal/g | 3.8 | 常见干粮标签区间【经验】 | 干粮 | B | 摄入量护栏 |
-| `KCAL_PER_G_AS_FED`（wet） | kcal/g | 0.9 | 未取得权威数值 | 湿粮 | C | 摄入量护栏 |
+| `ME_KCAL_PER_G_AS_FED`（dry） | kcal/g | 3.8 | 常见干粮标签区间【经验】 | 干粮 | B | 摄入量护栏 |
+| `ME_KCAL_PER_G_AS_FED`（wet） | kcal/g | 0.9 | 未取得权威数值 | 湿粮 | C | 摄入量护栏 |
 | `WATER_FRACTION`（dry） | — | 0.07 | *Br J Nutr* 2011（试验干粮 6.3%） | 干粮 | A | 水分平衡回归 |
 | `WATER_FRACTION`（wet） | — | 0.78 | 未取得权威数值 | 湿粮 | C | 水分平衡回归 |
-| `DIGESTIBILITY` | — | 0.85 | 干物质消化率经验区间 | 全部 | B | 粪便量护栏 |
+| `DIGESTIBILITY_MASS` | — | 0.85 | 干物质消化率经验区间；**仅用于质量账本，不用于能量账本** | 全部 | B | 粪便量护栏 |
+| `ME_KCAL_PER_G_DME`（派生） | kcal/g DME | = ME_AS_FED / (1 − WATER_FRACTION) | 由上两行推导（dry ≈ 4.086） | 全部 | B | 能量守恒测试 |
 | `KCAL_PER_KG_FAT` | kcal/kg | 7700 | 体脂能量密度【经验】 | 体重换算 | B | 体重变化回归 |
 | `GASTRIC_HALF_TIME_H` | h | 2.5 | 无权威来源 | 全部 | C | 进食次数护栏 |
 | `TRANSIT_HALF_TIME_H` | h | 6.0 | 无权威来源 | 全部 | C | 排便次数护栏 |
 | `STOMACH_CAP_DME_G` | g | 60 | 无权威来源 | 全部 | C | 单次进食量护栏 |
 | `SATIETY_DME_G` | g | 25 | 无权威来源 | 全部 | C | 饥饿信号曲线校准 |
 | `RESERVE_NORMAL` | kcal | 1200 | 由体重与体况反推 | 4 kg 成猫 | C | 体况映射 |
+| `MASS_AT_RESERVE_REF` | kg | 4.0 | 储备参考点对应体重 | 全部 | C | 体重一致性测试 |
 | `WATER_TARGET_ML_PER_KG_DAY` | ml/kg/day | 45（区间 23–51，目标 42–51） | 2026 *J Anim Sci* scoping review | 健康成猫 | A | 饮水/尿量回归 |
-| `URINE_ML_PER_KG_DAY` | ml/kg/day | 15（区间 10–20） | Merck Vet Manual | 健康成猫 | A | 排尿次数护栏 |
+| `URINE_NOMINAL_ML_PER_KG_DAY` | ml/kg/day | 15（正常带 10–20） | Merck Vet Manual | 健康成猫 | A | 排尿次数护栏 |
+| `URINE_MIN_ML_PER_KG_DAY` | ml/kg/day | 5 | 尿液浓缩能力的工程下限【假设】 | 脱水时 | C | 限水场景测试 |
+| `URINE_MAX_ML_PER_KG_DAY` | ml/kg/day | 30 | 最大排泄能力的工程上限【假设】 | 过量饮水时 | C | 过量饮水场景测试 |
+| `BODY_WATER_ML_PER_KG` | ml/kg | 600 | 全身体水约占体重 60%【假设】 | 全部 | C | 脱水百分比口径 |
 | `INSENSIBLE_ML_PER_KG_DAY` | ml/kg/day | 20 | 按总摄入 ~45% 估算 | 全部 | C | 水平衡回归 |
 | `FECAL_WATER_FRACTION` | — | 0.10 | 近似 | 全部 | C | 水平衡回归 |
-| `THIRST_LAG` / `THIRST_SPAN` | — | 0.02 / 0.15 | 猫渴觉滞后【经验】 | 全部 | B | 饮水行为观察 |
+| `THIRST_LAG` / `THIRST_SPAN` | — | 0.02 / 0.06 | 猫渴觉滞后【经验】 | 全部 | B | 饮水行为观察 |
 | `FLOWING_WATER_BONUS` | — | 0.0 | 综述否证水源类型影响 | 全部 | A | 回归断言 = 0 |
 | `AWAKE_SUSTAIN_H` | h | 16 | 按 12–16 h 睡眠反推 | 成猫 | C | 睡眠总时长护栏 |
 | `SLEEP_RECOVER_H` | h | 12 | 同上 | 成猫 | C | 同上 |
@@ -727,25 +848,31 @@ muscle_tone: 7 天滑动平均活动量 → 0..1
 | 换算 | 公式 | 说明 |
 | --- | --- | --- |
 | as-fed → DME | `dme_g = as_fed_g * (1 - water_fraction(kind))` | 碗内以 as-fed 存储，胃内以 DME 存储 |
-| as-fed → kcal | `kcal = as_fed_g * kcal_per_g_as_fed(kind)` | 能量按 as-fed 标签值 |
+| as-fed → ME | `me_kcal = as_fed_g * ME_KCAL_PER_G_AS_FED(kind)` | 标签值为**代谢能**，已扣除粪便能量损失 |
+| DME → ME | `me_kcal = dme_g * ME_KCAL_PER_G_DME(kind)` | `ME_KCAL_PER_G_DME = ME_AS_FED / (1 − WATER_FRACTION)` |
 | as-fed → 食物水分 | `ml = as_fed_g * water_fraction(kind)` | 1 g 水 ≈ 1 ml |
 | 储备 → 体重 | `Δkg = Δkcal / 7700` | 体脂能量密度 |
 | 体况评分 | `BCS = f(reserve / RESERVE_NORMAL)` | 分段线性映射到 1–9 |
 | 时间 | 全部速率以 **每秒** 表示；小时/天仅用于展示与日节律 | 避免单位混用 |
 | 尿/便 | 尿 ml、便 g（干重近似） | 排泄物 deposit 记录同单位 |
 
+**能量账本禁止乘消化率**：`DIGESTIBILITY_MASS` 只作用于质量账本（决定粪便质量）；乘进能量吸收会与 MER（本身是代谢能需求）重复计算（§4.2.1）。
+
 **禁止**：在生理代码中直接出现字面量换算系数（如 `* 0.78`），必须调用上述换算函数；CI 通过 grep 检查。
 
 ### 4.12 生理模型自洽性不变量（属性测试必须覆盖）
 
-1. **能量守恒**：`intake_kcal - unabsorbed_kcal - burn_kcal == Δreserve`（误差 < 1e-3）。
-2. **水平衡**：`water_in - water_out == Δhydration`（误差 < 1e-3 ml）。
-3. **质量守恒**：`摄入 DME == 吸收 + 排出 + 体内留存`。
-4. **范围不变量**：所有变量恒在 §4.2–§4.8 声明的范围内。
-5. **无 NaN/Inf**：任意 dt（1 ms ~ 10 天）与任意命令序列后状态有限。
-6. **频率无关性**：dt = 200 ms 与 dt = 2 s 跑 8 h，终值差异 < 1%（闭式积分正确性）。
-7. **日总量护栏**：7 天统计落在 §22.4 区间（睡眠、水摄入、尿量、排泄次数、活跃占比）。
-8. **单位一致性**：碗内 as-fed 与胃内 DME 不得直接相加；换算必须经过 §4.11 函数。
+1. **质量守恒（逐桶与总和）**：`Σ stomach[k] + Σ gut[k] + Σ absorbed_dme_cum[k] + Σ fecal_dme_cum[k] == Σ intake_dme_cum[k]`（误差 < 1e-4 g）。
+2. **能量守恒**：`me_in_cum == me_absorbed_cum + me_in_stomach_and_gut`（误差 < 1e-3 kcal）；`Δreserve == me_absorbed − burn`（误差 < 1e-3 kcal）。
+3. **体重一致性**：`Δbody_mass_kg * KCAL_PER_KG_FAT == Δenergy_reserve_kcal`。
+4. **水平衡**：`water_in − insensible − fecal_water − urine == Δbody_water_ml`（误差 < 1e-3 ml）；且**在调节范围内 Δbody_water ≡ 0**（无漂移）。
+5. **水分无界漂移防护**：任意 30 天模拟后 `body_water_ml` 恒在 [0.5, 1.1] × 正常值内（§4.3.4）。
+6. **范围不变量**：所有变量恒在 §4.2–§4.8 声明的范围内；`stomach_dme_total() ≤ STOMACH_CAP_DME_G`。
+7. **无 NaN/Inf**：任意 dt（1 ms ~ 10 天）与任意命令序列后状态有限。
+8. **频率无关性**：dt = 200 ms 与 dt = 2 s 跑 8 h，终值差异 < 1%（闭式积分正确性）。
+9. **解析奇点**：`k_e ≈ k_t` 时两室解必须退化为 `t*k*exp(-k*t)`（构造该参数组合测试）。
+10. **日总量护栏**：7 天统计落在 §22.4 区间（睡眠、水摄入、尿量、排泄次数、活跃占比）。
+11. **单位一致性**：碗内 as-fed 与胃内 DME 不得直接相加；换算必须经过 §4.11 函数；能量账本不得乘消化率。
 
 ---
 
@@ -1153,27 +1280,50 @@ U(b) = [ Σ_i  w_i(b) * curve_i(input_i) ] * M_personality(b) * M_emotion(b) * M
 
 ### 6.8 行为的生命周期与上下文
 
+生命周期按 §16.5.1 的四类分别定义，**不强迫所有行为使用同一套 Start/Main/Finish**：
+
 ```text
-Start  : 规划（寻路、选定目标、朝向）、进入姿态过渡
-Main   : 循环推进（移动/进食/睡眠…），更新 progress 与状态变更
-Finish : 收尾（离开、清理、姿态复位），产出事件
+Finite（有限行为）:
+  Start  : 规划（寻路、选定目标、朝向）、进入姿态过渡
+  Main   : 推进至完成条件（吃够/喝够/排泄完成/搬运到位/玩够）
+  Finish : 收尾（离开、清理、姿态复位），产出事件 → 决策点
+
+Continuous（持续状态）:
+  Enter  : 进入（选好地点/姿态到位）
+  Sustain: 维持（可长期；期间可被内部条件或外部事件结束）
+  Exit   : 退出（睡够/被惊扰/地点变差）→ 决策点
+
+Instant（瞬时反应）:
+  React  : 固定短时长（0.3–2 s）的反应姿态 → 决策点
+
+External（外部约束）:
+  Begin    : 外部命令触发（被摸/被抱起/被拖动）
+  Sustain2 : 外部持续；猫的 struggle / 僵直由内核计算
+  End      : 外部结束或猫挣脱
+  Recovery : 必须经过恢复行为（抖毛/整理）→ 决策点
 ```
 
-每个行为有私有上下文（`BehaviorContext`），例如：
+**行为私有上下文**（`BehaviorContext`）随行为推进，示例：
 
 ```rust
 pub enum BehaviorContext {
-    Eat { bowl: ItemId, target_grams: f32, eaten_grams: f32, pauses: u32 },
-    Sleep { place: ItemId, stage: SleepStage, episode_h: f32, disturbances: u32 },
-    Eliminate { box_id: ItemId, kind: EliminationKind, phase: ElimPhase },
-    PlaySolo { toy: ItemId, sequence: PlaySequence, phase: PlayPhase },
-    Approach { target: Vec2, path: Path, arrived: bool },
+    Eat { bowl: ItemId, target_dme_g: f32, eaten_as_fed_g: f32, pauses: u32 },
+    Drink { bowl: ItemId, target_ml: f32, drunk_ml: f32 },
+    Sleep { place: SleepPlace, stage: SleepStage, episode_h: f32, disturbances: u32 },
+    Eliminate { box_id: Option<ItemId>, kind: EliminationKind, phase: ElimPhase, amount: f32 },
+    Play { toy: ItemId, phase: PlayPhase, captures: u32 },
     Social { human: HumanId, gesture: SocialGesture, duration: f32 },
+    Nest { site: NestId, material: Option<ItemId>, phase: NestPhase, carried: u32 },
+    Approach { target: Vec2, path: Path, arrived: bool },
     Idle,
 }
 ```
 
-**行为可以在 Main 阶段自行结束**（例如吃完目标克数、睡够了、被物品状态变化终止），并触发新的决策点。
+**结束规则**：
+- Finite 行为可在 Main 阶段自行结束（吃完目标量、睡够、被物品状态变化终止），并触发决策点。
+- Continuous 行为**没有** `max_until`（Sleep 除外：单次上限 4 h 后自然醒），只能由内部条件或打断结束。
+- Instant 行为时长固定，结束后立即重决策。
+- External 行为**必须**经过 Recovery 才能回到决策点（防止"被放下瞬间行为状态突变"）。
 
 ### 6.9 避免行为循环与无意义移动
 
@@ -1621,7 +1771,7 @@ ApproachFood → 到达吸附点 → 嗅闻(1–3 s) → 判断:
 
 ### 9.7 验收场景
 
-1. 碗内 30 g 干粮 + 猫 hunger=0.7 → 出现 ApproachFood → Eat，`stomach_dme_g` 上升、碗内克数下降、产生 `Ate` 事件。
+1. 碗内 30 g 干粮 + 猫 hunger=0.7 → 出现 ApproachFood → Eat，`stomach_dme_total()` 上升、碗内克数下降、产生 `Ate` 事件。
 2. 碗内湿粮放置 12 小时（freshness < 0.3）→ 猫嗅闻后拒食，产生"刨地掩盖"行为，不进食。
 3. 碗空 + hunger=0.8 → 猫出现讨食行为（接近主人/在碗边等待），而不是"卡住"。
 4. 水盆 freshness=0.2 → 猫饮水效用下降；换水后恢复。
@@ -2213,7 +2363,8 @@ pub struct Personality {
 ### 13.4 移动与朝向
 
 ```text
-移动状态: pos (Vec2), heading (f32), speed (m/s), path (Path), path_index
+移动状态（存于 World.cat_poses，§13.8）: pos (Vec2), heading (f32), speed (m/s)
+行为侧只持有计划: path (Path), path_index（路径是计划，不是位置）
 速度档: 慢走 0.3 / 正常走 0.6 / 小跑 1.2 / 冲刺 2.5 (逻辑单位/秒)【假设】
 转向: 角速度上限（避免瞬时转身），转弯时减速
 到达容差: 距离吸附点 < 0.05 且朝向误差 < 15°
@@ -2254,6 +2405,62 @@ pub struct Personality {
 
 ---
 
+### 13.8 位置数据所有权（权威定义）
+
+> **本节是"猫在哪里"的唯一权威定义。** 其他章节（§14、§15、§16、§17、§19）只能引用本节，不得另存位置。
+
+#### 13.8.1 决策
+
+| 问题 | 决策 |
+| --- | --- |
+| 位置状态由谁持有 | **catty-world 的 `World.cat_poses: Vec<CatPose>`**（每只猫一条记录） |
+| 生命内核是否持有位置 | **否**。`Cat` 结构中**没有** position / heading / speed 字段；`HandlingState` 也不存位置 |
+| 读取方式 | 内核通过 `WorldAccess::cat_pose(cat) -> CatPose` 读取；渲染/存档通过 `Snapshot.world.cat_poses` 读取 |
+| 写入口 | 只有两个，且都在 catty-world 内部：`move_cat`（自主移动）与 `set_cat_pose_external`（外部约束） |
+| 被抱起/拖动/放下 | 由 `set_cat_pose_external` 写位置；`HandlingState` 只记录 mode / since / struggle（struggle 由内核计算，不是外部写入） |
+
+```rust
+pub struct CatPose { pub pos: Vec2, pub heading: f32, pub speed: f32, pub on_perch: Option<ItemId> }
+
+pub trait WorldAccess {
+    // —— 读（所有模块可用）——
+    fn cat_pose(&self, cat: CatId) -> CatPose;
+    fn items(&self) -> &[Item];
+    fn nests(&self) -> &[Nest];
+    fn humans(&self) -> &[HumanPresence];
+    fn env(&self) -> &Environment;
+    fn reachability(&self, from: Vec2, to: Vec2) -> bool;
+    fn path(&self, from: Vec2, to: Vec2) -> Option<Path>;
+
+    // —— 写（权限受限，见 §13.8.2）——
+    fn move_cat(&mut self, cat: CatId, step: MoveStep);                    // 仅 behaviors/* 执行层
+    fn set_cat_pose_external(&mut self, cat: CatId, pose: CatPose, reason: ExternalMoveReason);  // 仅命令处理
+}
+```
+
+#### 13.8.2 写权限矩阵
+
+| 模块 | 读位置 | 写位置 | 说明 |
+| --- | --- | --- | --- |
+| behaviors/*（执行层） | ✅ | ✅ 仅 `move_cat` | 自主移动（行走、跳跃、接近） |
+| 命令处理（PickUp / PutDown / DragTo） | ✅ | ✅ 仅 `set_cat_pose_external` | 外部物理约束，**唯一**外部写入口 |
+| decision / perception / utility | ✅ | ❌ | 只读（距离、视野、可达性判断） |
+| pathfinding（catty-world 内部） | ✅ | ❌ | 读取起点，不改位置 |
+| render | ✅（快照） | ❌ | 只读快照 |
+| storage | ✅（快照） | ❌ | 存档只写 `World.cat_poses` 一份 |
+| interaction / emotion / body | ✅ | ❌ | 位置不是生命状态 |
+
+**CI 审计规则**：除 `move_cat` 与 `set_cat_pose_external` 两个函数体外，全仓库**不得**出现对 `cat_poses` 的写操作；`Cat` 与 `HandlingState` 结构中**不得**新增位置字段。
+
+#### 13.8.3 与其他系统的衔接
+
+- **寻路**：以 `cat_pose().pos` 为起点，路径结果存放在 `Behavior.path`（路径是计划，不是位置）。
+- **动画**：`Snapshot` 中的 `world.cat_poses` 是唯一来源；`PoseIntent` 不含位置（§14.4）。
+- **存档**：`Snapshot` 持久化 `cat_poses`（§19.8），恢复时写回 `World`，**不保留第二份副本**。
+- **MockWorld（阶段一）**：实现同一 trait，`move_cat` 用"抽象距离 + 固定到达时间"模拟，`reachability` 恒为 true（§16.11）。
+- **多猫预留**：`cat_poses` 为 `Vec`，第一阶段长度为 1。
+
+
 ## 14. 动画与身体表现系统设计
 
 ### 14.1 核心原则：动画是行为的镜像
@@ -2271,20 +2478,45 @@ pub struct Personality {
 4. 行为切换 → 姿态必须**连续过渡**，不允许硬切。
 5. 微行为（§14.7）由动画层生成，但**不写回**任何内核状态。
 
-### 14.2 身体表现技术方案对比
+### 14.2 身体表现技术方案（主方案与降级方案）
 
-| 方案 | 优点 | 缺点 | 结论 |
+#### 14.2.1 方案对比
+
+| 方案 | 优点 | 缺点 | 定位 |
 | --- | --- | --- | --- |
-| **整帧精灵动画**（每个行为一套帧） | 制作直观、表现力强 | 切换必跳变；组合爆炸（行为 × 情绪 × 姿态）；素材量大 | ❌ 不作为主方案（仅可用于个别一次性动作，如"打哈欠"） |
+| **整帧精灵动画**（每个行为一套帧） | 制作直观 | 切换必跳变；组合爆炸（行为 × 情绪 × 姿态）；素材量大 | **仅用于降级 L3 与个别一次性动作**（如打哈欠、抖毛） |
 | **2D 分层部件（cut-out）+ 参数化姿态** | 姿态连续、组合自由、素材量小、CPU 开销低 | 需要程序化运动（步态、尾巴摆动）实现 | ✅ **第一阶段主方案** |
 | **2D 骨骼动画（Spine 类）** | 行业成熟、动作可复用 | Rust 侧无成熟轻量运行时（§21.4）；需引入资源管线 | ⚠️ 未来可选，接口预留 |
 | **矢量骨骼（SVG + 程序化）** | 缩放无损、体积小 | 渲染成本高于位图；需 `resvg`/`thorvg` | ⚠️ 备选（高 DPI 场景） |
-| **3D** | 表现力最强 | 常驻 GPU、依赖重、动画制作成本高 | ❌ 第一阶段不做（§21.9）；扩展路径见 §14.11 |
+| **3D** | 表现力最强 | 常驻 GPU、依赖重、制作成本高 | ❌ 第一阶段不做（§21.9）；扩展路径见 §14.11 |
 
-**选定方案**：**2D 分层部件 + 参数化姿态 + 弹簧平滑 + 程序化运动**。
-- 猫由少量部件组成：躯干、头、4 条腿（各 2 段）、尾巴（多段链）、双耳、双眼、口鼻、可选胡须。
-- 每个部件是一张 PNG（带锚点），由 `PoseIntent` 计算出的变换（位置/旋转/缩放）合成。
-- 步态、尾巴摆动、呼吸等**程序化生成**，不依赖预制帧。
+#### 14.2.2 主方案（唯一）
+
+**主方案 = PNG 分层部件图集 + 参数化姿态（`PoseIntent`）+ 程序化运动 + 弹簧过渡。**
+
+**"PNG 精灵资源"与"分层部件"的关系（消除歧义）**：
+- 本项目的 PNG 精灵资源**就是部件图集**：每张 PNG 是一个身体部件（躯干、头、腿段、尾段、耳、眼），带锚点，由 JSON 骨架描述层级与 IK 链长度。
+- **不是**"每个行为一套逐帧精灵表"。逐帧精灵表只出现在降级方案 L3 与个别一次性动作中。
+- 部件由 `PoseIntent` 计算出的变换（位置/旋转/缩放）合成；步态、尾巴摆动、呼吸等**程序化生成**。
+
+#### 14.2.3 降级方案（按代价递增）
+
+| 级别 | 触发条件 | 降级内容 | 代价 |
+| --- | --- | --- | --- |
+| **L1** | 性能或稳定性不足 | 尾巴链 5 段 → 3 段；四肢 IK → 预设姿态 | 表现力下降 |
+| **L2** | L1 仍不足 | 关闭程序化步态，改用 4–6 帧步行循环（整帧精灵） | 行为切换可能轻微跳变 |
+| **L3** | L2 仍不足 | 关闭局部触摸形变与微行为，只保留整体姿态 | 抚摸反馈变弱、"活着"感下降 |
+
+降级必须记录在阶段报告中，并同步更新 §20.1 预算表。
+
+#### 14.2.4 职责划分（避免职责漂移）
+
+| 组件 | 职责 | 禁止 |
+| --- | --- | --- |
+| **`PoseIntent`**（内核产出） | 只表达**目标姿态**（含被抱起、局部触摸反馈），不含时间与位置 | 不得包含位置（位置来自 `Snapshot.world.cat_poses`，§13.8）；不得包含动画时序 |
+| **Animator**（渲染层） | 弹簧/阻尼过渡、IK 求解、步态相位、尾巴链、微行为、把 `Behavior.sub_phase` 映射为姿态细节 | 不得写回内核；不得自行决定"猫在做什么"；不得缓存行为用于决策 |
+| **SceneRenderer** | 部件合成、物品绘制、脏矩形计算 | 不得修改姿态参数（只读 Animator 输出） |
+| **Platform（呈现层）** | 分层窗口、`UpdateLayeredWindow`、命中测试与穿透、DPI、多显示器 | 不得包含任何动画或模拟逻辑 |
 
 ### 14.3 身体部件与控制
 
@@ -2306,7 +2538,7 @@ pub struct Personality {
 
 ### 14.4 内核 → 动画的数据契约
 
-**契约内容**：内核每 tick 产出一个 `PoseIntent`（目标姿态）+ 当前 `Behavior`（含 `SubPhase`）+ 位置/朝向/速度。动画层**只读**，不写回。
+**契约内容**：内核每 tick 产出一个 `PoseIntent`（目标姿态）+ 当前 `Behavior`（含 `SubPhase`）；**位置/朝向/速度来自 `Snapshot.world.cat_poses`（§13.8），不在 `PoseIntent` 中**。动画层**只读**，不写回。
 
 ```rust
 pub struct PoseIntent {
@@ -2350,38 +2582,59 @@ pose_intent = base_pose(behavior.kind, behavior.sub_phase)
 
 #### 14.4.1 行为 → 姿态映射表（覆盖表）
 
-> **覆盖规则**：`BehaviorKind` × `SubPhase` 的每个组合都必须在本表中有对应姿态；§22.10 用静态检查 + 渲染测试验证。
+> **覆盖规则**：§16.5.2 合法组合表中的**每一个** `BehaviorKind` + `SubPhase` 组合都必须在本表中有对应姿态；§22.10 用静态检查 + 渲染测试验证。
 
-| 行为 | 主要姿态 | 附加表现 |
-| --- | --- | --- |
-| Idle | 坐/站，呼吸起伏 | 眨眼、耳朵转动、尾巴慢摆 |
-| Wander / Follow | 行走 | 步态相位、转向 |
-| Explore / Investigate | 行走 + 低头嗅闻 | 停顿、环顾 |
-| Observe | 坐姿、头转向目标 | 耳朵前倾 |
-| Rest | 趴卧 | 呼吸、耳朵、尾巴尖 |
-| Sleep | 侧卧/蜷卧 | 呼吸变慢、REM 抽动、换姿势 |
-| ApproachFood / Eat | 行走 → 低头进食 | 咀嚼节奏、抬头观察 |
-| ApproachWater / Drink | 行走 → 低头饮水 | 舔水节奏 |
-| ApproachLitter / Eliminate | 行走 → 进入 → 刨砂 → 蹲 → 掩埋 → 跳出 | 砂粒飞散（可选） |
-| Groom | 坐/趴 + 舔毛 | 舔舐节奏、部位切换、抖毛 |
-| Stretch / Yawn | 伸展 / 哈欠 | 过渡姿态 |
-| Scratch | 后腿站立、前爪抓挠 | 身体前倾 |
-| PlaySolo / PlayWithHuman / Hunt | 盯 → 潜行 → 冲刺 → 扑抓 | 身体压低、臀部摇摆 |
-| ApproachHuman / Rub | 行走 → 蹭 | 头部摩擦 |
-| Knead | 趴 + 前爪交替踩 | 呼噜 |
-| SlowBlink | 坐/趴 | 缓慢闭眼再睁开 |
-| SeekAttention | 坐/站、看向主人 | 叫声（可选） |
-| SitWithHuman | 坐在主人旁 | 放松姿态 |
-| Hide / Retreat | 蜷缩在隐蔽处 | 身体缩小、眼睛观察 |
-| Startle | 炸毛、弓背、跳开 | 尾巴炸开 |
-| NestSearch | 低头嗅闻、环顾 | 选址姿态 |
-| CollectMaterial / CarryMaterial | 低头叼起、叼着行走 | 速度降低、头抬起 |
-| ArrangeNest | 放下、踩压、转圈 | 反复整理 |
-| Jump | 蹲 → 跃起 → 落地 | 落地压缩 |
-| BeingPetted | 姿态随 `touch.response` 变化 | 眯眼/蹭手/甩尾/耳后压 + 部位级形变 |
-| BeingHeld | 悬空（放松/僵直/挣扎） | 随 `held.struggle` 变化 |
-| BeingPutDown | 落地 + 抖毛 | 整理毛发 |
-| BeingDragged | 被拖动 + 挣扎 | 强烈不适表现 |
+**行为级映射**：
+
+| 行为 | 生命周期 | 主要姿态 | 附加表现 |
+| --- | --- | --- | --- |
+| Idle | Continuous | 坐/站，呼吸起伏 | 眨眼、耳朵转动、尾巴慢摆 |
+| Wander / Follow | Finite | 行走 | 步态相位、转向 |
+| Explore / Investigate | Finite | 行走 + 低头嗅闻 | 停顿、环顾 |
+| Observe | Finite | 坐姿、头转向目标 | 耳朵前倾 |
+| Rest | Continuous | 趴卧（Loaf/SideLie） | 呼吸、耳朵、尾巴尖 |
+| Sleep | Continuous | 侧卧/蜷卧 | 呼吸变慢、REM 抽动、换姿势 |
+| ApproachFood / Eat | Finite | 行走 → 低头进食 | 咀嚼节奏、抬头观察 |
+| ApproachWater / Drink | Finite | 行走 → 低头饮水 | 舔水节奏 |
+| ApproachLitter / Eliminate | Finite | 行走 → 进入 → 刨砂 → 蹲 → 掩埋 → 跳出 | 砂粒飞散（可选） |
+| Groom | Finite | 坐/趴 + 舔毛 | 舔舐节奏、部位切换、抖毛 |
+| Stretch / Yawn | Finite | 伸展 / 哈欠 | 过渡姿态 |
+| Scratch | Finite | 后腿站立、前爪抓挠 | 身体前倾 |
+| PlaySolo / PlayWithHuman / Hunt | Finite | 盯 → 潜行 → 冲刺 → 扑抓 | 身体压低、臀部摇摆 |
+| ApproachHuman / Rub | Finite | 行走 → 蹭 | 头部摩擦 |
+| Knead | Finite | 趴 + 前爪交替踩 | 呼噜 |
+| SlowBlink | Finite | 坐/趴 | 缓慢闭眼再睁开 |
+| SeekAttention | Finite | 坐/站、看向主人 | 叫声（可选） |
+| SitWithHuman | Finite | 坐在主人旁 | 放松姿态 |
+| Hide | Continuous | 蜷缩在隐蔽处 | 身体缩小、眼睛观察 |
+| Retreat | Finite | 后退/转身离开 | 尾巴夹紧 |
+| Startle | Instant | 炸毛、弓背、跳开 | 尾巴炸开（0.3–2 s 固定时长） |
+| NestSearch | Finite | 低头嗅闻、环顾 | 选址姿态 |
+| CollectMaterial | Finite | 低头叼起 | 评估姿态 |
+| CarryMaterial | Finite | 叼着行走 | 速度降低、头抬起 |
+| ArrangeNest | Finite | 放下、踩压、转圈 | 反复整理 |
+| Jump | Finite | 蹲 → 跃起 → 落地 | 落地压缩 |
+| BeingPetted | External | 姿态随 `touch.response` 变化 | 眯眼/蹭手/甩尾/耳后压 + 部位级形变 |
+| BeingHeld | External | 悬空（放松/僵直/挣扎） | 随 `held.struggle` 变化 |
+| BeingDragged | External | 被拖动 + 挣扎 | 强烈不适表现 |
+| BeingPutDown | Finite | 落地 + 抖毛 | 整理毛发（External 的 Recovery） |
+
+**SubPhase 级补充（保证每个合法阶段都有姿态）**：
+
+| 家族 | 阶段 → 姿态要点 |
+| --- | --- |
+| EatPhase | Sniff 头低鼻前；Ingest 低头咀嚼；Pause 抬头张望；Finish 抬头离开 |
+| DrinkPhase | Sniff 头低；Lap 舔水（舌节奏）；Pause 抬头；Finish 离开 |
+| ElimPhase | Inspect 站立嗅闻；Enter 跳入；Dig 前爪刨动；Squat 蹲姿；Excrete 蹲姿保持；Cover 前爪掩埋；Exit 跳出；SniffAfter 回头嗅闻 |
+| SleepPhase | Settle 踩圈/转圈后趴下；Drowsy 半闭眼；Light 侧卧呼吸慢；Deep 蜷卧呼吸更慢；Rem 抽动；WakeStretch 伸展 |
+| RestPhase | Settle 趴下；Loaf 收爪趴；SideLie 侧卧 |
+| GroomPhase | Lick 舔舐；SwitchRegion 换部位；Shake 抖毛 |
+| PlayPhase | Stalk 压低潜行；Pounce 冲刺；Grasp 前爪按住；Bite 咬；Release 松开 |
+| NestPhase | Search 嗅闻；Pick 叼起；Carry 叼行；Place 放下；Pat 踩压；Turn 转圈 |
+| SocialPhase | Approach 靠近；Contact 接触/蹭；Hold 保持 |
+| ScratchPhase | Reach 前爪伸出；Scratch 抓挠；Release 收回 |
+| JumpPhase | Crouch 下蹲；Leap 腾空；Land 落地压缩 |
+| HidePhase | Enter 进入；Crouch 蜷缩；Observe 探头观察 |
 
 **契约约束**：
 1. `PoseIntent` 只包含**目标值**，不含时间信息；过渡由渲染层负责。
@@ -2653,7 +2906,8 @@ pub struct Cat {
     pub memory: Memory,              // 统一记忆（§16.10）
     pub behavior: Behavior,          // 当前行为与上下文（§6）
     pub pose_intent: PoseIntent,     // 由行为导出的"姿态意图"（§14.4），渲染层负责平滑
-    pub handling: HandlingState,     // 外部物理约束（被抱起/被拖动），见 §16.6
+    pub handling: HandlingState,     // 外部物理约束（被抱起/被拖动），见 §16.6；**不含位置**
+    // 注意：猫的位置/朝向/速度由 World.cat_poses 持有（§13.8），本结构不存储
     pub rng: CatRng,                 // 每只猫独立确定性 RNG
 }
 
@@ -2671,14 +2925,15 @@ pub struct Identity {
 ```rust
 pub struct Body {
     // —— 能量与营养（单位见 §4.11）——
-    pub stomach_dme_g: f32,          // 胃内干物质当量 0..60
-    pub gut_dme_g: f32,              // 肠道内容物 0..120
+    pub stomach: [f32; N_FOOD_KINDS],   // 胃内各食物种类 DME 克（按种类分桶，§4.2.2）
+    pub gut: [f32; N_FOOD_KINDS],       // 肠道内各食物种类 DME 克
+    // stomach_dme_total() / gut_dme_total() 为派生访问器，不存储
     pub energy_reserve_kcal: f32,    // 0..2000
     pub body_mass_kg: f32,           // 2.0..8.0
     pub body_condition: f32,         // 1..9
 
     // —— 水分 ——
-    pub hydration_ml: f32,           // 0..400
+    pub body_water_ml: f32,           // 全身体水；范围 0.5×–1.1× body_water_normal()
     pub water_intake_today_ml: f32,
 
     // —— 睡眠 ——
@@ -2723,7 +2978,7 @@ pub struct Condition {
 **已移除的重复/无依据字段**（审计结论，§16.12）：
 - `circadian_phase`：昼夜相位由 `SimClock` 推导，**不**在 Body 中存储。
 - `health.last_vet_check`：本项目不模拟兽医流程，移除。
-- `stomach_content_g` 改名为 `stomach_dme_g`，明确单位。
+- `stomach_content_g` 改名为 `stomach_dme_total()`，明确单位。
 
 ### 16.3 情绪与关系
 
@@ -2759,8 +3014,9 @@ pub struct Personality {
 ```rust
 pub struct Behavior {
     pub current: BehaviorKind,
-    pub phase: LifecyclePhase,       // Start / Main / Finish（每个行为都必须实现三段）
-    pub sub_phase: SubPhase,         // 行为内部细分阶段（见下）
+    pub lifecycle: LifecycleKind,    // 有限 / 持续 / 瞬时 / 外部约束（§16.5.1）
+    pub phase: LifecyclePhase,       // 合法取值由 lifecycle 决定（§16.5.1）
+    pub sub_phase: Option<SubPhase>,  // 合法取值由 kind 决定（§16.5.2）；无细分阶段的行为为 None
     pub started_at: SimTime,
     pub min_until: SimTime,          // 最短持续时间（此之前不可被打断，除 L0）
     pub max_until: SimTime,          // 最长持续时间（到点强制进入 Finish）
@@ -2775,7 +3031,23 @@ pub struct Behavior {
     pub progress_stamp: (SimTime, f32),        // 进度停滞检测用
 }
 
-pub enum LifecyclePhase { Start, Main, Finish }
+pub enum LifecycleKind { Finite, Continuous, Instant, External }
+
+pub enum LifecyclePhase {
+    // Finite
+    Start, Main, Finish,
+    // Continuous
+    Enter, Sustain, Exit,
+    // Instant
+    React,
+    // External
+    Begin, Sustain2, End, Recovery,
+}
+
+impl Behavior {
+    /// 唯一构造入口：非法 (kind, sub_phase) 组合直接拒绝
+    pub fn begin(kind: BehaviorKind, sub: Option<SubPhase>, now: SimTime) -> Result<Behavior, IllegalCombination>;
+}
 ```
 
 #### BehaviorKind（完整枚举，覆盖文档中出现的所有行为）
@@ -2794,19 +3066,73 @@ pub enum LifecyclePhase { Start, Main, Finish }
 | 被互动 | `BeingPetted`、`BeingHeld`、`BeingPutDown`、`BeingDragged` |
 | 移动 | `Jump` |
 
-#### SubPhase（行为内部阶段；文档中出现的"步骤"必须落在这里，而不是新增 BehaviorKind）
+#### 16.5.1 行为生命周期分类（四类）
 
-| SubPhase 枚举 | 属于 | 步骤 |
+**不是所有行为都用 Start/Main/Finish。** 每个 `BehaviorKind` 归属且仅归属一类：
+
+| 类型 | 生命周期 | 结束条件 | 可否被打断 | 意图栈 | 典型行为 |
+| --- | --- | --- | --- | --- | --- |
+| **Finite 有限行为** | `Start`（规划/进入）→ `Main`（推进至完成条件）→ `Finish`（收尾）→ 决策点 | 完成条件或 `max_until` | 可（L0–L3，按承诺与滞回） | ✅ 被打断后入栈 | Eat、Drink、Eliminate、Groom、Stretch、Yawn、Scratch、PlaySolo、PlayWithHuman、Hunt、ApproachX、Wander、Explore、Observe、Investigate、Rub、Knead、SlowBlink、SeekAttention、Follow、SitWithHuman、NestSearch、CollectMaterial、CarryMaterial、ArrangeNest、Jump、Retreat、BeingPutDown |
+| **Continuous 持续状态** | `Enter` → `Sustain`（可长期维持）→ `Exit` → 决策点 | 内部条件（睡够/压力变化/地点变差）或外部打断；**无 max_until**（Sleep 有单次上限 4 h 后自然醒） | 可 | ❌ 不入栈（重新评估即可） | Sleep、Rest、Idle、Hide |
+| **Instant 瞬时反应** | `Trigger` → `React`（固定短时长 0.3–2 s）→ 决策点 | 固定时长 | 不可（除 L0） | ❌ | Startle |
+| **External 外部约束** | `Begin`（外部命令）→ `Sustain2`（外部持续）→ `End` → **必须经 `Recovery`**（抖毛/整理）→ 决策点 | 外部命令结束，或猫挣脱/逃脱 | 由猫的反应决定（struggle 由内核计算） | ❌ | BeingPetted、BeingHeld、BeingDragged |
+
+**规则**：
+1. `lifecycle` 由 `BehaviorKind` 唯一决定（查表，不允许运行时覆盖）。
+2. `phase` 的合法取值由 `lifecycle` 决定；出现非法 phase 视为实现缺陷。
+3. 只有 Finite 行为进入意图栈（§6.5）；Continuous 被打断后直接重新评估，不"回来继续"。
+4. External 行为**不能**直接跳到决策点，必须经过 `Recovery`（例如被抱起后放下 → `BeingPutDown` → 抖毛 → 决策点）。
+
+#### 16.5.2 SubPhase 家族与合法组合表
+
+**家族枚举**：
+
+| 家族 | 阶段 |
+| --- | --- |
+| `EatPhase` | Sniff、Ingest、Pause、Finish |
+| `DrinkPhase` | Sniff、Lap、Pause、Finish |
+| `ElimPhase` | Inspect、Enter、Dig、Squat、Excrete、Cover、Exit、SniffAfter |
+| `SleepPhase` | Settle（含踩圈）、Drowsy、Light、Deep、Rem、WakeStretch |
+| `RestPhase` | Settle、Loaf、SideLie |
+| `GroomPhase` | Lick、SwitchRegion、Shake |
+| `PlayPhase` | Stalk、Pounce、Grasp、Bite、Release |
+| `NestPhase` | Search、Pick、Carry、Place、Pat、Turn |
+| `SocialPhase` | Approach、Contact、Hold |
+| `ScratchPhase` | Reach、Scratch、Release |
+| `JumpPhase` | Crouch、Leap、Land |
+| `HidePhase` | Enter、Crouch、Observe |
+
+**合法组合表（唯一权威；不是笛卡尔积）**：
+
+| BehaviorKind | 允许的 SubPhase | 生命周期 |
 | --- | --- | --- |
-| `ElimPhase` | Eliminate | `Inspect`、`Enter`、`Dig`、`Squat`、`Excrete`、`Cover`、`Exit`、`SniffAfter` |
-| `SleepPhase` | Sleep | `Settle`（含踩圈）、`Drowsy`、`Light`、`Deep`、`Rem`、`WakeStretch` |
-| `EatPhase` | Eat | `Sniff`、`Ingest`、`Pause`、`Finish` |
-| `PlayPhase` | PlaySolo / PlayWithHuman / Hunt | `Stalk`、`Pounce`、`Grasp`、`Bite`、`Release` |
-| `NestPhase` | NestSearch / CollectMaterial / CarryMaterial / ArrangeNest | `Search`、`Pick`、`Carry`、`Place`、`Pat`、`Turn` |
-| `SocialPhase` | Rub / Knead / SeekAttention | `Approach`、`Contact`、`Hold` |
-| `GroomPhase` | Groom | `Lick`、`SwitchRegion`、`Shake` |
+| Eat | EatPhase 全部 | Finite |
+| Drink | DrinkPhase 全部 | Finite |
+| Eliminate | ElimPhase 全部 | Finite |
+| Sleep | SleepPhase 全部 | Continuous |
+| Rest | RestPhase 全部 | Continuous |
+| Idle | **None** | Continuous |
+| Hide | HidePhase 全部 | Continuous |
+| Groom | GroomPhase 全部 | Finite |
+| PlaySolo / PlayWithHuman / Hunt | PlayPhase 全部 | Finite |
+| NestSearch | NestPhase{Search} | Finite |
+| CollectMaterial | NestPhase{Search, Pick} | Finite |
+| CarryMaterial | NestPhase{Carry} | Finite |
+| ArrangeNest | NestPhase{Place, Pat, Turn} | Finite |
+| Rub / Knead / SeekAttention / ApproachHuman / SlowBlink / SitWithHuman / Follow | SocialPhase 全部 | Finite |
+| Scratch | ScratchPhase 全部 | Finite |
+| Jump | JumpPhase 全部 | Finite |
+| Wander / Explore / Observe / Investigate / Retreat | **None** | Finite |
+| ApproachFood / ApproachWater / ApproachLitter | **None** | Finite |
+| Startle | **None** | Instant |
+| BeingPetted / BeingHeld / BeingDragged | **None** | External |
+| BeingPutDown | **None** | Finite（作为 External 的 Recovery） |
 
-**规则**：任何在文档/动画表中出现的动作，必须能映射到 `BehaviorKind` + `SubPhase`；**不得**出现"只在动画里存在、内核不知道"的动作（微行为除外，见 §14.7）。新增行为必须同步更新本表、§6.3 考量因子、§14.2 动画映射、§23 对应阶段。
+**构造与测试规则**：
+1. 唯一构造入口是 `Behavior::begin(kind, sub, now)`；**非法组合返回 `IllegalCombination`，不得被创建**。
+2. 测试必须断言：① 每个合法组合都有执行逻辑（存在对应 step 函数）；② 每个合法组合都有姿态映射（§14.4.1）；③ **笛卡尔积减去合法集合**中的每个组合都被拒绝（属性测试）。
+3. **新增行为时必须同步更新**：本表、§6.3 考量因子、§14.4.1 姿态映射、§23 对应阶段；CI 的覆盖测试会在缺失时失败。
+4. `sub_phase = None` 的行为在动画层使用"整体姿态 + 程序化运动"，不得为其伪造阶段。
 
 #### BehaviorContext
 
@@ -2864,18 +3190,18 @@ pub enum Command {                       // 外部 → 内核（不写生命状�
 | Call / SlowBlink / MakeNoise | 无 | 听觉/视觉刺激 | ❌ 否 |
 | OfferToy | 玩具运动状态 | 视觉（运动物体） | ❌ 否 |
 | SetPresence / SetRoom / SetTimeScale | 主人存在、环境、时钟倍率 | 社交/环境刺激 | ❌ 否 |
-| **PickUp / PutDown / DragTo** | **猫的位置（外部物理约束）** | 强烈触觉+本体感觉刺激 | ⚠️ **例外**：只写 `HandlingState` 与位置，**不写**任何生理/情绪/关系数值；猫的反应（挣扎/僵住/逃脱）由决策与执行产生 |
+| **PickUp / PutDown / DragTo** | **猫的位置（经 `set_cat_pose_external`，§13.8）** | 强烈触觉+本体感觉刺激 | ⚠️ **例外**：只写 `HandlingState` 与 `World.cat_poses`，**不写**任何生理/情绪/关系数值；猫的反应（挣扎/僵住/逃脱）由决策与执行产生 |
 
 ```rust
 pub struct HandlingState {
     pub mode: HandlingMode,     // None / Held / Dragged / BeingPutDown
     pub since: SimTime,
-    pub holder_pos: Vec2,
     pub struggle: f32,          // 由内核计算（不是外部写入）
+    // 位置不在此处：由 World.cat_poses 持有（§13.8）
 }
 ```
 
-**审计规则（CI 检查）**：除 `HandlingState` 与 `Cat.position` 外，任何 Command 的处理函数**不得**写入 `body / emotion / bond / personality / memory / behavior.current`。
+**审计规则（CI 检查）**：命令处理函数只允许写 ① 世界状态（物品、主人、环境）、② `HandlingState`、③ `World.cat_poses`（仅经 `set_cat_pose_external`）；**不得**写入 `body / emotion / bond / personality / memory / behavior.current`。
 
 #### SimEvent
 
@@ -2906,6 +3232,7 @@ pub enum SimEvent {
 pub struct World {
     pub bounds: Rect,                       // 地面区域（逻辑坐标）
     pub nav: NavGrid,
+    pub cat_poses: Vec<CatPose>,           // 猫的位置/朝向/速度（权威，§13.8）
     pub items: Vec<Item>,                   // 上限 64
     pub nests: Vec<Nest>,                   // 自主窝（§10.8），上限 4
     pub soil: Vec<SoilPatch>,               // 地面脏污（盆外排泄等），上限 16
@@ -3055,12 +3382,13 @@ pub struct PerceivedItem {
 
 ```rust
 pub trait WorldAccess {          // catty-core 只依赖此 trait，不依赖具体世界实现
+    fn cat_pose(&self, cat: CatId) -> CatPose;               // 位置唯一读入口（§13.8）
     fn items(&self) -> &[Item];
     fn nests(&self) -> &[Nest];
     fn humans(&self) -> &[HumanPresence];
     fn env(&self) -> &Environment;
-    fn position_of(&self, cat: CatId) -> Vec2;
-    fn move_cat(&mut self, cat: CatId, to: Vec2, dt: f32);   // 抽象移动（无寻路）
+    fn move_cat(&mut self, cat: CatId, step: MoveStep);       // 抽象移动（Mock 下无寻路）
+    fn set_cat_pose_external(&mut self, cat: CatId, pose: CatPose, reason: ExternalMoveReason);
     fn reachability(&self, from: Vec2, to: Vec2) -> bool;     // Mock 下恒为 true
 }
 ```
@@ -3078,7 +3406,7 @@ pub trait WorldAccess {          // catty-core 只依赖此 trait，不依赖具
 2. 感知可用资源：碗空时**不**产生 `Eat` 候选；碗内食物新鲜度低时 `Eat` 效用下降或拒食。
 3. 自主决策：相同状态下不同性格/情绪产生不同选择。
 4. 行为执行：`Eat` 推进 `SubPhase`，按 `ingest_rate` 消耗碗内食物。
-5. 状态变化：`stomach_dme_g` 上升、`energy_reserve_kcal` 变化、`hydration_ml` 变化。
+5. 状态变化：`stomach_dme_total()` 上升、`energy_reserve_kcal` 变化、`body_water_ml` 变化。
 6. 产生事件：`Ate`、`Drank`、`Eliminated`、`FellAsleep`、`BehaviorChanged`。
 7. 物品状态变化：食物减少、deposits 增加、氨气上升、清洁度下降。
 8. 完整如厕流程：`ApproachLitter → Eliminate(Inspect/Enter/Dig/Squat/Excrete/Cover/Exit)`，且脏盆导致犹豫/拒用/盆外排泄（用 Mock 注入脏污即可验证）。
@@ -3094,7 +3422,7 @@ pub trait WorldAccess {          // catty-core 只依赖此 trait，不依赖具
 | 物品信念/偏好 | `Memory`（M2/M3） | 曾出现在 `Perception::known_items` | 移入 Memory |
 | 姿态 | 内核 `PoseIntent`（目标值） | 曾同时存在 `Cat.pose` 与渲染层 PoseResolver | 内核只出意图，渲染负责平滑 |
 | 关系历史/里程碑 | `HistorySummary` | 曾有 `Bond.history` | 统一到历史摘要 |
-| 猫的位置 | `Cat.position`（被抱起时由 HandlingState 覆盖） | 曾隐含在 Behavior/Path 中 | 显式字段 |
+| 猫的位置/朝向/速度 | `World.cat_poses`（§13.8） | 曾出现 `Cat.position`、`HandlingState.holder_pos`、隐含在 Behavior/Path 中 | 收敛为唯一权威；两个写入口（`move_cat` / `set_cat_pose_external`） |
 | 不适度 | 由 conditions 合成 | 曾作为独立可写字段 | 只读派生 |
 | RNG | `CatRng` | — | 保持 |
 
@@ -3107,6 +3435,46 @@ pub trait WorldAccess {          // catty-core 只依赖此 trait，不依赖具
 - **无环**。若未来新增模块，CI 的依赖边界检查（§15.2）必须阻止反向依赖。
 
 ---
+
+### 16.13 字段、枚举与参数的引用完整性
+
+> 本节回应"是否存在没有被任何行为或系统使用的字段、枚举、参数"。审计方法：对文档中定义的每个结构体字段、枚举变体与参数，统计其在全文的引用；**只出现一次（仅定义处）的实体必须补上明确使用者，或被删除**。
+
+**已删除（无使用者或重复）**：
+
+| 实体 | 删除原因 |
+| --- | --- |
+| `HandlingState.holder_pos` | 位置重复；位置唯一归属 `World.cat_poses`（§13.8） |
+| `Cat.position` / `Cat.pose` | 位置归世界、姿态意图归 `PoseIntent` |
+| `Body.circadian_phase` | 相位由 `SimClock` 推导 |
+| `Health.last_vet_check` | 不模拟兽医流程 |
+| `FoodBowlState.total_grams` | 可由 `contents` 求和派生 |
+| `bowl_clean` / `surface_clean` | 统一为 `Item.cleanliness` |
+| `Perception::known_items` / `ItemBelief` | 移入 `Memory`（M2/M3） |
+
+**补齐使用者的字段**（此前仅在定义处出现）：
+
+| 字段 / 枚举 | 使用者 |
+| --- | --- |
+| `Identity.name/breed/coat/life_stage/age_days` | UI 显示、存档（§19.8）、品种参数表（§12.5）、生命阶段参数（§12.6） |
+| `Item.anchor_points` | `Affordance.approach_point`（§6.3）、寻路目标点（§13.3）、吸附点术语（§1.5） |
+| `Affordance.satisfies/requires/base_utility/cost/item_kind` | 候选生成（§6.3）、效用计算（§6.4）、可达性过滤（§6.2） |
+| `Perception.visible_items/audible/human/env/novelty` | 候选生成、惊吓与社交刺激、决策输入（§7.11） |
+| `PerceivedHuman.attention_to_cat/is_moving/last_call` | 接近主人效用、跟随行为、呼唤响应（§11.5、§11.7） |
+| `EmotionalEvent.valence/decay_half_life` | 情绪冲击计算与衰减（§5.2、§5.3）、关系更新（§5.5） |
+| `Behavior.min_until/max_until/intent_stack/progress_stamp/last_decision/started_at/interruptible` | 最短/最长时长与打断（§6.5）、意图栈恢复（§6.5）、停滞检测（§6.9）、决策调试（§6.11） |
+| `Body.last_urination/last_defecation` | 排便紧迫度上调（§4.5）、健康 Condition 判定（§4.7）、日摘要（§19.10） |
+| `LitterBoxState.last_scoop/last_change` | 清洁度与氨气演化（§8.4）、UI 显示"上次清理" |
+| `Nest.owner/materials` | 建窝归属与材料统计（§10.8.6）、多猫预留 |
+| `World.nav` | 寻路与可达性预计算（§13.3） |
+| `Cat.rng` | 决策抽样（§6.7）、可重放（§18.9） |
+| `DecisionRecord.trigger/chosen/candidates/hysteresis/sampled` | 决策调试视图（§6.11）、回归测试断言 |
+| `ParamMeta.value/unit/range` | 参数登记与调参范围校验（§3.5）、CI 参数检查 |
+| `SimEvent` 全部变体 | 见 §18.8 的事件消费者表 |
+| `LifecycleKind/LifecyclePhase/SubPhase` 各变体 | §16.5.1/§16.5.2 合法组合表、§22.10 覆盖测试、§14.4.1 姿态映射 |
+
+**参数引用规则**：§4.10 的每个参数必须在 §4 方程或 §22.4 护栏中被**按名引用**（反引号形式），否则视为未使用参数，CI 检查应报错。本轮已把 `RER_COEFF`、`MER_FACTOR_*`、`STOMACH_CAP_DME_G`、`WATER_TARGET_ML_PER_KG_DAY`、`FECAL_WATER_FRACTION`、`SLEEP_STAGE_RECOVERY`、`SLEEP_CYCLE_MIN`、`WAKE_THRESHOLD`、`CIRCADIAN_AMPLITUDE`、`BLADDER_CAP_ML`、`COLON_CAP_G`、`URINE_NOMINAL_ML_PER_KG_DAY`、`URINE_TIMES_PER_DAY`、`DEFECATION_TIMES_PER_DAY`、`ACTIVE_FRACTION_OF_DAY` 全部接入方程或护栏。
+
 
 ## 17. 核心模块职责与依赖关系
 
@@ -3170,25 +3538,31 @@ pub trait WorldAccess {          // catty-core 只依赖此 trait，不依赖具
 
 **依赖规则**：`decision` 只能读 `body/emotion/bond/personality/perception/memory/world`，**不能直接写**它们；所有状态变更由 `behaviors/*` 在执行阶段完成（"决策与执行分离"）。这保证行为切换时状态一致，也便于回放调试。
 
+**位置写权限（§13.8.2）**：猫的位置只存在于 `catty-world` 的 `World.cat_poses`；写入口仅 `move_cat`（`behaviors/*` 调用）与 `set_cat_pose_external`（PickUp/PutDown/DragTo 命令处理调用）。`decision`、`perception`、`render`、`storage`、`interaction` 全部只读。CI 必须检查 `cat_poses` 的写操作只出现在这两个函数内。
+
 ---
 
 ## 18. 生命模拟时钟与事件系统
 
 > **本章是全文档唯一的时间与频率权威定义。** 其他章节（§15.5、§19、§20、§22、§23）**只能引用本章**，不得自行声明频率或时间阈值。若其他章节与本章冲突，以本章为准。
 
-### 18.1 三个时钟的职责
+### 18.1 四个时钟的职责
+
+> **本轮修正**：v0.2 只有"单调钟 + 墙钟"，在 macOS 上无法区分"用户改了系统时间"与"系统挂起"，且存在重复结算风险。本轮引入**双单调钟**。
 
 | 时钟 | 来源 | 唯一职责 | 禁止用于 |
 | --- | --- | --- | --- |
-| **WallClock（墙钟）** | `SystemTime`（UTC 毫秒） | ① 计算"程序未运行/系统挂起"的时长；② 启动与离线结算后锚定昼夜相位；③ 存档 `saved_at` | **禁止**用于推进模拟、节拍间隔、动画时长 |
-| **MonotonicClock（单调钟）** | `Instant`（Windows = QPC） | ① 节拍调度与唤醒；② 在线 `dt`；③ 性能度量 | 禁止用于离线时长（各平台挂起语义不一致） |
-| **SimTime（模拟时间）** | 内核 `f64` 秒，**仅由 app 层传入的 `dt` 累加** | 一切生命逻辑、行为时长、事件时间戳 | 禁止由内核自行读取系统时钟 |
+| **WallClock（墙钟）** | `SystemTime`（UTC 毫秒） | ① 进程未运行期间的离线时长；② 启动与离线结算后的昼夜相位锚定；③ 存档 `saved_at`；④ 异常检测 | **禁止**用于推进模拟、节拍间隔、动画时长 |
+| **MonoRun（运行单调钟）** | Windows `QueryUnbiasedInterruptTime` / macOS `mach_absolute_time` / Linux `CLOCK_MONOTONIC` | **不含挂起**的运行时间：在线 `dt` 的来源 | 禁止用于离线时长 |
+| **MonoAll（含挂起单调钟）** | Windows `QueryPerformanceCounter` / macOS `mach_continuous_time` / Linux `CLOCK_BOOTTIME` | **含挂起**的真实经过时间：未模拟时长的来源 | 禁止直接作为在线 `dt`（会把挂起时间算进在线推进） |
+| **SimTime（模拟时间）** | 内核 `f64` 秒 | 一切生命逻辑、行为时长、事件时间戳 | 禁止由内核自行读取系统时钟 |
 
 **硬性规则**：
-1. 内核**不读任何系统时钟**。`step(dt, cmds)` 的 `dt` 由 app 层给出。
-2. **SimTime 只由单调钟差累加**，在线期间与墙钟完全解耦。因此用户改系统时间**不会**让猫"瞬间变饿"或"跳过一天"。
-3. **昼夜相位由 SimTime 累加**，只在两个时刻用墙钟重新锚定：进程启动、离线结算完成。运行期间改系统时间不会造成作息突变。
-4. `dt` 上限：单个在线 `dt` 超过 `MAX_ONLINE_GAP` 时不得线性外推，必须转入离线结算（§18.6）。
+1. 内核**不读任何系统时钟**；`step(dt_sim, cmds)` 的 `dt_sim` 由 app 层给出。
+2. **在线推进只使用 MonoRun**：`dt_sim = dt_run × time_scale`；`SimTime += dt_sim`。
+3. **未模拟时长只使用 MonoAll**（§18.6），与在线推进互不重叠，**从结构上消除重复结算**。
+4. **昼夜相位由 SimTime 累加**：`phase = anchor_phase + (SimTime − anchor_sim) / 86400 (mod 1)`，因此与 `time_scale` 自动一致；只在启动与离线结算后用墙钟锚定（且锚定前需通过 §18.5 的异常检查）。
+5. 单个在线 `dt_run` 超过 `MAX_ONLINE_GAP` 时不得线性外推（§18.6）。
 
 ### 18.2 权威频率表
 
@@ -3212,59 +3586,79 @@ pub trait WorldAccess {          // catty-core 只依赖此 trait，不依赖具
 ### 18.3 在线时间推进规则
 
 ```text
-每个唤醒周期：
-  mono_now  = MonotonicClock::now()
-  dt_mono   = mono_now - last_mono          // 唯一在线时间来源
-  wall_now  = WallClock::now()
-  dt_wall   = wall_now - last_wall
+每个唤醒周期:
+  dt_run  = MonoRun.delta()      # 运行时间（不含挂起）
+  dt_all  = MonoAll.delta()      # 真实经过（含挂起）
+  dt_wall = WallClock.delta()
 
-  1. 异常判定（§18.5）：比较 dt_wall 与 dt_mono
-  2. 挂起判定（§18.4）：是否收到电源事件，或 dt_mono > MAX_ONLINE_GAP
-  3. 若判定为"未模拟时间" → fast_forward(未模拟时长)（§19.3），不调用 step
-  4. 否则 → step(dt_mono, cmds)；SimTime += dt_mono
-  5. last_mono = mono_now；last_wall = wall_now
+  1. 异常检测（§18.5）
+  2. 未模拟时长判定（§18.6，唯一权威函数）
+  3. 若 unobserved_real > 0:
+       fast_forward(unobserved_real * time_scale)     # 内部不再调用 step
+       重置 last_* 读数；本周期**不再**调用 step
+     否则:
+       step(dt_run * time_scale)                      # 在线推进
+       SimTime += dt_run * time_scale
+  4. 发布快照（脏检测）、按 T6 策略写盘
 ```
 
-**未模拟时长的取值**：`unobserved = max(dt_wall, dt_mono)`，并记录两者差值；若差值 > `SUSPEND_TOLERANCE`（60 s）记为 `ClockAnomaly`（§18.5）。
+**时间倍率**：`time_scale` 在**所有**路径统一应用——在线推进（`dt_run × time_scale`）、离线结算（`unobserved_real × time_scale`）、昼夜相位（由 SimTime 推导，自动一致）。**禁止**在某一路径单独应用倍率。
 
 ### 18.4 各平台休眠/挂起处理
 
-| 平台 | 单调钟在挂起期间 | 挂起检测 | 未模拟时长取值 | 备注 |
+| 平台 | MonoRun（不含挂起） | MonoAll（含挂起） | 挂起检测 | 备注 |
 | --- | --- | --- | --- | --- |
-| **Windows** | **继续走**（QPC 含睡眠/休眠时间） | `WM_POWERBROADCAST`：`PBT_APMSUSPEND` / `PBT_APMRESUMEAUTOMATIC`；兜底：`dt_mono > MAX_ONLINE_GAP` | `dt_wall`（与 `dt_mono` 交叉校验） | 若直接把含睡眠的 `dt_mono` 喂给 `step`，猫会"一觉醒来饿到极限"，这是必须避免的 bug |
-| **macOS** | **不推进**（`mach_absolute_time`） | `NSWorkspaceWillSleepNotification` / `DidWakeNotification`；兜底：`dt_wall - dt_mono > SUSPEND_TOLERANCE` | `dt_wall` | 若只依赖单调钟，挂起时间会**静默丢失**（猫"时间冻结"） |
-| **Linux** | `CLOCK_MONOTONIC` 不含挂起；`CLOCK_BOOTTIME` 含挂起 | `systemd-inhibit` / logind 事件；兜底同上 | `CLOCK_BOOTTIME` 差值 | 唤醒定时器用 `timerfd` + `CLOCK_BOOTTIME`，确保挂起期间到期的定时器在唤醒后触发 |
+| **Windows** | `QueryUnbiasedInterruptTime` | `QueryPerformanceCounter`（QPC 含睡眠/休眠） | `WM_POWERBROADCAST`（`PBT_APMSUSPEND` / `PBT_APMRESUMEAUTOMATIC`） | v0.2 曾把含睡眠的 QPC 直接当 `dt`，会导致"一觉醒来饿到极限"；本轮由 MonoRun/MonoAll 分离彻底解决 |
+| **macOS** | `mach_absolute_time`（挂起不推进） | `mach_continuous_time`（含挂起） | `NSWorkspaceWillSleepNotification` / `DidWakeNotification` | v0.2 无法区分"改时间"与"挂起"；本轮用 MonoAll 消除歧义 |
+| **Linux** | `CLOCK_MONOTONIC` | `CLOCK_BOOTTIME` | logind / `systemd-inhibit` | 唤醒定时器用 `timerfd` + `CLOCK_BOOTTIME` |
 
 **统一规则（跨平台）**：
-1. 挂起前：写盘 + 记录 `(wall, mono, SimTime)` 三元组。
-2. 唤醒后：`unobserved = max(dt_wall, dt_mono)`；若 `unobserved > MAX_ONLINE_GAP` → `fast_forward`。
-3. **禁止**把 `unobserved` 作为单个 `dt` 传给 `step`（会绕过离线边界保护）。
-4. 挂起事件丢失（无电源事件）时，靠 `dt` 阈值兜底，两条路径都必须有测试（§18.10）。
+1. 挂起前：写盘 + 记录 `(wall, mono_run, mono_all, SimTime)`。
+2. 唤醒后：`unobserved_real = dt_all − dt_run`（挂起部分），由 §18.6 的唯一函数计算；**不使用墙钟差作为未模拟时长的主来源**（墙钟只用于异常检测与进程未运行场景）。
+3. 挂起事件丢失时，由 `dt_run > MAX_ONLINE_GAP` 与 `dt_all − dt_run > 0` 双重兜底。
+4. **禁止**把 `dt_all` 作为单个 `dt` 传给 `step`。
 
 ### 18.5 墙钟异常处理
 
 | 异常 | 判定 | 处理 |
 | --- | --- | --- |
-| **回拨**（用户改时间 / NTP 回拨） | `dt_wall < 0` | 只按 `dt_mono` 推进模拟；**不做离线结算**；记录 `ClockAnomaly::Backward{amount}`；昼夜相位**不**回退（相位由 SimTime 累加） |
-| **大幅回拨**（> 1 h） | `dt_wall < -1h` | 同上，并额外标记 `ClockAnomaly::LargeBackward`；存档 `saved_at` 仍写当前墙钟（不伪造） |
-| **前跳**（运行中墙钟突增） | `dt_wall - dt_mono > ANOMALY_TOLERANCE`（默认 5 min） | **不**模拟这段墙钟差（程序其实在运行）；记录 `ClockAnomaly::Forward{amount}`；昼夜相位保持连续 |
-| **小幅 NTP 校正**（< 5 min） | 差值在容差内 | 忽略，不影响模拟；仅影响存档时间戳 |
-| **前跳 + 无单调钟差**（进程未运行后重启） | 启动时 `saved_at` 与当前墙钟差 | 视为离线时长 → `fast_forward`（§19.3）；若差值为负（存档来自"未来"）→ 按 0 处理并记异常 |
-| **时间流速设置**（用户可选 2×/4×） | 非异常 | SimTime 推进速率 = `dt_mono * time_scale`；**昼夜相位按同一倍率推进**；离线结算同样按倍率换算（§2.4、§19.3） |
+| **回拨**（用户改时间 / NTP 回拨） | `dt_wall < 0` | 记录 `ClockAnomaly::Backward{amount}`；模拟推进不受影响（只依赖 MonoRun/MonoAll）；**昼夜相位不回退** |
+| **大幅回拨**（> 1 h） | `dt_wall < −1 h` | 同上，额外标记 `LargeBackward`；离线结算后**不**用墙钟锚定相位（改用"按模拟时长推进相位"） |
+| **前跳**（墙钟突增） | `|dt_wall − dt_all| > ANOMALY_TOLERANCE`（默认 5 min） | 记录 `ClockAnomaly::Forward/Drift`；**不模拟**这段差值（程序其实一直在运行或已由 MonoAll 覆盖） |
+| **小幅 NTP 校正**（< 5 min） | 差值在容差内 | 忽略；仅影响存档时间戳 |
+| **进程未运行后重启** | `now_wall − saved_at` | 离线时长取该差值；为负则取 0 并记异常 |
+| **回拨 + 挂起同时发生** | `dt_wall < 0` 且 `dt_all − dt_run > 0` | **未模拟时长 = dt_all − dt_run**（真实经过，不受回拨影响）；记录 Backward；相位按模拟时长推进，**不**按墙钟回拨 |
+| **时间流速设置** | 非异常 | 见 §18.3：所有路径统一乘 `time_scale` |
 
-**为什么"运行中前跳不模拟"**：墙钟前跳可能是用户手动改时间或时区变化，此时程序一直在运行，猫并没有"消失"过。把它当成离线时间会让猫凭空变饿，是错误行为。
+### 18.6 在线与离线的时间边界（唯一权威函数）
 
-### 18.6 在线与离线的时间边界（权威阈值）
+```rust
+/// 未模拟时长的唯一计算入口（app 层实现，其他章节只能引用本函数）
+fn unobserved_real(dt_run: f64, dt_all: f64, power_event: bool) -> f64 {
+    let suspend = (dt_all - dt_run).max(0.0);          // 挂起部分（平台无关）
+    if power_event || suspend > 0.0 || dt_run > MAX_ONLINE_GAP {
+        dt_all.max(0.0)                                 // 全部真实经过时间都算未模拟（不与 step 重叠）
+    } else {
+        0.0
+    }
+}
+```
+
+**判定表**：
 
 | 情形 | 判定 | 处理 |
 | --- | --- | --- |
-| 正常在线 | `dt_mono ≤ MAX_ONLINE_GAP` 且无挂起事件 | `step(dt_mono)` |
-| tick 被系统长时间延迟（合盖未挂起、调试器、磁盘卡顿） | `dt_mono > MAX_ONLINE_GAP`（默认 **10 min**） | `fast_forward(dt_mono)` |
-| 系统挂起/休眠 | 电源事件，或 `unobserved > MAX_ONLINE_GAP` | `fast_forward(unobserved)` |
-| 进程未运行（关闭/崩溃） | 启动时 `now_wall - saved_at` | `fast_forward`；时长为负则取 0 并记异常 |
-| 离线时长超过上限 | `T > MAX_OFFLINE`（默认 7 天） | 截断到 `MAX_OFFLINE` + 生成"长期缺席"事件（§19.6） |
+| 正常在线 | `suspend == 0` 且 `dt_run ≤ MAX_ONLINE_GAP` | `step(dt_run × time_scale)` |
+| 系统挂起/休眠 | `power_event` 或 `suspend > 0` | `fast_forward(dt_all × time_scale)`；本周期**不再** `step` |
+| tick 被长时间延迟（合盖未挂起、调试器、磁盘卡顿） | `dt_run > MAX_ONLINE_GAP`（默认 **10 min**） | `fast_forward(dt_all × time_scale)` |
+| 进程未运行（关闭/崩溃） | 启动时 `now_wall − saved_at` | `fast_forward`；为负取 0 并记异常 |
+| 离线时长超过上限 | `T_sim > MAX_OFFLINE_SIM`（默认 **7 天模拟时间**） | 截断 + 生成"长期缺席"事件（§19.6） |
 
-**边界不重叠、不遗漏**：所有 `dt` 要么进 `step`，要么进 `fast_forward`，不存在第三条路径；`fast_forward` 内部不再调用 `step`（避免双计时间）。
+**边界不重叠、不遗漏、不倒退**：
+1. 任何时刻只有两条路径：`step` 或 `fast_forward`；`fast_forward` 内部**不再**调用 `step`。
+2. `fast_forward` 之后必须重置 `last_run/last_all/last_wall`，避免下一周期重复计入。
+3. `dt_all ≥ dt_run` 恒成立（平台保证）；若违反（实现错误）取 `max(0, dt_all − dt_run)` 并记异常。
+4. **`MAX_OFFLINE_SIM` 是模拟时间上限，不是真实时间上限**：`time_scale = 4` 时，真实离线 1.75 天即触顶。理由：边界保护（§19.6）是按猫的状态设计的，必须作用在模拟时间上。
 
 ### 18.7 时钟转换流程图
 
@@ -3274,38 +3668,38 @@ pub trait WorldAccess {          // catty-core 只依赖此 trait，不依赖具
                     └──────────────┬───────────────┘
                                    ▼
                     ┌──────────────────────────────┐
-                    │ 读取 mono_now, wall_now      │
-                    │ dt_mono, dt_wall             │
+                    │ 读取 dt_run / dt_all / dt_wall│
                     └──────────────┬───────────────┘
                                    ▼
                     ┌──────────────────────────────┐
-                    │ dt_wall < 0 ?                │──是──► 记 Backward 异常
-                    └──────────────┬───────────────┘        仅用 dt_mono 推进
-                                   │否                      （不做离线结算）
-                                   ▼
-                    ┌──────────────────────────────┐
-                    │ 收到挂起/唤醒事件            │──是──► unobserved = max(dt_wall, dt_mono)
-                    │ 或 dt_mono > MAX_ONLINE_GAP  │        │
-                    │ 或 dt_wall-dt_mono > 容差    │        ▼
-                    └──────────────┬───────────────┘   ┌─────────────────────┐
-                                   │否                  │ unobserved > GAP ?  │
-                                   ▼                    └────┬───────────┬────┘
-                    ┌──────────────────────────────┐        是│           │否
-                    │ step(dt_mono, cmds)          │          ▼           ▼
-                    │ SimTime += dt_mono           │   fast_forward(未模拟时长)  step(dt_mono)
-                    └──────────────┬───────────────┘   （§19.3；内部不再 step）
-                                   ▼                              │
-                    ┌──────────────────────────────┐                ▼
-                    │ 发布快照（脏检测）           │◄───────────────┘
+                    │ 异常检测（§18.5）            │
+                    │ dt_wall<0 → Backward         │
+                    │ |dt_wall−dt_all|>TOL → Drift │
                     └──────────────┬───────────────┘
                                    ▼
                     ┌──────────────────────────────┐
-                    │ 记录 last_mono/last_wall     │
-                    │ 按 T6 策略写盘               │
-                    └──────────────────────────────┘
+                    │ suspend = max(0, dt_all−dt_run)│
+                    │ unobserved = unobserved_real()│
+                    └──────────────┬───────────────┘
+                          unobserved>0 │            │ =0
+                                       ▼            ▼
+                        ┌────────────────────┐  ┌──────────────────────────┐
+                        │ fast_forward(       │  │ step(dt_run × time_scale)│
+                        │   unobserved×scale) │  │ SimTime += dt_run×scale  │
+                        │ 本周期不再 step     │  └────────────┬─────────────┘
+                        └─────────┬──────────┘               │
+                                  └────────────┬─────────────┘
+                                               ▼
+                                ┌──────────────────────────────┐
+                                │ 重置 last_run/last_all/last_wall│
+                                │ 发布快照（脏检测）           │
+                                │ 按 T6 策略写盘               │
+                                └──────────────────────────────┘
 
-  启动路径：读档 → unobserved = now_wall - saved_at（负值取 0）
-            → fast_forward(unobserved) → 用墙钟锚定昼夜相位 → 进入 Active
+  启动路径：读档 → offline_real = max(0, now_wall − saved_at)
+            → T_sim = min(offline_real × time_scale, MAX_OFFLINE_SIM)
+            → fast_forward(T_sim) → 相位锚定（若存在 Backward/Drift 异常则按模拟时长推进相位）
+            → 进入 Active
 ```
 
 ### 18.8 事件系统
@@ -3333,6 +3727,22 @@ Command ──► [命令分发器] ──► 世界变更（物品/主人/环�
 1. **刺激（Stimulus）**：外部世界变化（食物出现、声音、物品被移动、主人呼叫）。只更新世界与感知，**不直接产生行为**。
 2. **内部事件（InternalEvent）**：需求阈值跨越、健康状态变化、行为完成、被打断。驱动决策重评估与事件派生。
 3. **输出事件（SimEvent）**：给 UI/存档/日志用的通知。
+
+**SimEvent 的消费者（每个事件必须有明确用途，否则不应存在）**：
+
+| SimEvent | UI | 存档 | 调试/日志 |
+| --- | --- | --- | --- |
+| BehaviorChanged | 调试面板、动画过渡提示 | — | ✅ 决策回放 |
+| NeedCritical | 托盘提示（"该添水了"） | — | ✅ |
+| ConditionChanged | 健康提示 | ✅（触发写盘） | ✅ |
+| Eliminated / Ate / Drank | 状态栏 | ✅（触发写盘） | ✅ 日摘要统计 |
+| FellAsleep / WokeUp | — | ✅ | ✅ 睡眠统计 |
+| Startled | 提示音（可选） | — | ✅ |
+| BondChanged / Milestone | 成长反馈（里程碑提示） | ✅（里程碑入历史） | ✅ |
+| NestEvent | "猫叼走了你的袜子"提示 | ✅ | ✅ |
+| MemoryFormed | 调试面板 | ✅（随 memory 持久化） | ✅ |
+| ClockAnomaly / OfflineSettled | 离线摘要弹窗 | — | ✅ |
+| HumanFeedback | 气泡/提示 | — | ✅ |
 
 **为什么不是纯事件驱动**：情绪与生理是连续过程，用闭式积分比事件更自然；行为决策需要"周期性重新评估"来应对状态漂移。因此采用**混合模型**：连续量用积分，决策用"周期评估（T1）+ 事件立即触发"。
 
@@ -3372,6 +3782,15 @@ Command ──► [命令分发器] ──► 世界变更（物品/主人/环�
 | C13 | 时间流速 4× | `time_scale = 4` 在线 1 h | SimTime 增加 4 h；昼夜相位同步推进 4 h |
 | C14 | 挂起事件丢失 | 不发电源事件，仅 `dt_mono = 8 h` | 由 `MAX_ONLINE_GAP` 兜底进入 `fast_forward` |
 | C15 | 边界不双计 | `fast_forward` 后紧接 `step` | 总时间 = 两者之和，无重复结算（用 SimTime 与墙钟交叉断言） |
+| C16 | **回拨 + 挂起（Windows）** | dt_all=8h、dt_run≈0、dt_wall=−30min | 未模拟时长 = 8 h；记录 Backward；相位按模拟时长推进，不回拨 |
+| C17 | **前跳 + 挂起** | dt_all=8h、dt_run≈0、dt_wall=+9h | 未模拟时长 = 8 h（不多算 1 h）；记录 Drift 异常 |
+| C18 | **time_scale=4 + 挂起 2 h** | dt_all=2h、dt_run≈0 | fast_forward 8 h 模拟时间；SimTime 增加 8 h |
+| C19 | **time_scale=4 + 在线 1 h** | dt_run=1h、无挂起 | SimTime 增加 4 h；昼夜相位同步推进 4 h |
+| C20 | **fast_forward 后禁止 step** | 同一唤醒周期 | 断言该周期未调用 step；SimTime 增量 = 未模拟时长 × scale |
+| C21 | **MAX_OFFLINE + time_scale=4** | 真实离线 30 天 | T_sim = min(120 d, 7 d) = 7 d 模拟时间；生成长期缺席事件 |
+| C22 | **存档来自未来 + 挂起** | saved_at = now+2h，且随后挂起 1 h | 启动离线时长取 0（记异常）；唤醒后未模拟时长 = 1 h |
+| C23 | **隐藏态 + NTP 步进 2 min** | Hidden 频率 + 墙钟跳 2 min | 无异常、无影响（容差内） |
+| C24 | **连续两次挂起（中间无 tick）** | 挂起 1 h → 唤醒 → 立即挂起 2 h | 第二次未模拟时长 = 2 h（不重复计入第一次） |
 
 ---
 
@@ -3411,7 +3830,7 @@ Command ──► [命令分发器] ──► 世界变更（物品/主人/环�
 输入: 快照 S0, 未模拟时长 T (秒), time_scale
 输出: 快照 S1, FastForwardReport
 
-1. 换算:   T_eff = min(T * time_scale, MAX_OFFLINE)     // 默认 MAX_OFFLINE = 7 天
+1. 换算:   T_sim = min(unobserved_real * time_scale, MAX_OFFLINE_SIM)   // 上限作用于**模拟时间**（§18.6），默认 7 天
 2. 分段:   按"关键边界"把 T_eff 切成 [t_i, t_{i+1})
    边界来源（取最近的一个）:
      a. 昼夜边界（每 24 h）
@@ -3440,8 +3859,8 @@ Command ──► [命令分发器] ──► 世界变更（物品/主人/环�
 
 | 指标 | 允许偏差 | 理由 |
 | --- | --- | --- |
-| 胃内容物 / 能量储备 | ±10% | 进食时机不同导致的相位差 |
-| 体内水分 / 膀胱 / 结肠 | ±10% | 同上 |
+| `stomach_dme_total()` / `energy_reserve_kcal` | ±10% | 进食时机不同导致的相位差 |
+| `body_water_ml` / `bladder_ml` / `colon_g` | ±10%（`body_water_ml` 另要求落在 0.5–1.1× 正常值内） | 同上；水分在调节范围内恒定（§4.3.2） |
 | 睡眠压力 / 累计睡眠时长 | ±5% | 睡眠分配模板较稳定 |
 | 体重 | ±0.5% | 慢变量 |
 | 情绪各维度 | ±0.15（绝对值） | 情绪本身波动大 |
@@ -3537,7 +3956,9 @@ save/
 
 | 需求项 | 字段 | 说明 |
 | --- | --- | --- |
-| 猫咪生命状态 | `Cat.body`、`health` | 全部生理量 |
+| 猫咪身份 | `Cat.identity`（name / breed / coat / life_stage / age_days） | 外观与生命阶段 |
+| 猫的位置 | `World.cat_poses`（§13.8） | 唯一权威位置，不存第二份 |
+| 猫咪生命状态 | `Cat.body`、`health` | 全部生理量（含 `stomach[]`、`gut[]` 分桶） |
 | 生理需求 | 同上 | 物理量，非归一化值 |
 | 情绪状态 | `Cat.emotion`（含 recent 缓冲） | 缓冲上限 32 条 |
 | 性格参数 | `Cat.personality` | 含派生倾向缓存 |
@@ -3546,6 +3967,9 @@ save/
 | 当前行为 | `Cat.behavior.current/phase/target` | |
 | 行为上下文 | `Cat.behavior.context`、`cooldown` | |
 | 环境布局 | `World.bounds`、`items[].transform`、`layout_version` | |
+| 环境参数 | `World.env`（温度/光照/噪音基线） | 用户设置与当前环境 |
+| 地面脏污 | `World.soil` | 盆外排泄等留下的脏污点 |
+| 主人存在 | `World.humans`（present/activity） | 粗粒度，不含任何隐私数据 |
 | 环境物品状态 | `items[].state`、`cleanliness` | |
 | 食物和水 | `FoodBowlState`、`WaterBowlState` | |
 | 猫砂盆状态 | `LitterBoxState`（含 deposits） | deposits 上限 32，超出按最旧合并 |
@@ -3554,6 +3978,8 @@ save/
 | 上次模拟时间 | `saved_at_ms` + `SimClock.last_wall` | |
 | 时钟锚点 | `circadian_anchor_wall_ms`、`time_scale` | 相位锚定与流速 |
 | RNG 状态 | `CatRng` 种子与流位置 | 保证可重放 |
+| 姿态意图 | `Cat.pose_intent` | 供重启后首帧渲染使用 |
+| **不持久化** | `HandlingState`（被抱起/拖动）、`Behavior.path` | 重启后必为 None / 重新规划；被抱起状态不可能跨进程存在 |
 
 **体积预算**：单猫 + 20 个物品 + 32 条历史 + 记忆上限，序列化后 < 64 KB（目标 < 32 KB）。
 
@@ -3765,7 +4191,7 @@ save/
 | `bevy_ik` | 死（2020） | ⚠️ **自写两段骨骼 IK**（< 50 行） |
 | `resvg`/`usvg` 0.51.0 | 活跃 | ✅ 启动期把 SVG 素材栅格化 |
 
-**推荐**：第一阶段 **PNG 精灵表 + 手动帧动画 + 自写缓动/弹簧**；姿态参数化合成（§14.3）比"每行为一套帧动画"更利于自然过渡。更简实现：帧动画直接用 `enum State + 帧索引表`，无需任何动画库。
+**推荐（与 §14.2.2 主方案一致，不存在第二套主方案）**：第一阶段使用 **PNG 分层部件图集 + 参数化姿态（`PoseIntent`）+ 程序化运动 + 自写弹簧/缓动**；逐帧精灵表**仅**用于降级方案 L2/L3 与个别一次性动作（§14.2.3）。动画库一律不引入（自写 IK 与弹簧，见上表）。
 
 ### 21.5 寻路与空间
 
@@ -3879,11 +4305,11 @@ save/
 #[test]
 fn hungry_cat_goes_to_food_but_not_immediately() {
     let mut sim = SimBuilder::new().seed(42).build();
-    sim.set(|s| { s.cat.body.stomach_dme_g = 2.0; });   // 接近空腹
+    sim.set(|s| { s.cat.body.stomach_dme_total() = 2.0; });   // 接近空腹
     sim.cmd(Command::PlaceFood { bowl: BOWL_A, kind: FoodKind::Dry, grams: 30.0 });
     sim.expect_within(Duration::from_secs(60), BehaviorKind::ApproachFood);
     sim.expect_within(Duration::from_secs(180), BehaviorKind::Eat);
-    sim.expect(|s| s.cat.body.stomach_dme_g > 2.0);
+    sim.expect(|s| s.cat.body.stomach_dme_total() > 2.0);
 }
 ```
 
@@ -3899,7 +4325,8 @@ fn hungry_cat_goes_to_food_but_not_immediately() {
 | 睡眠片段数 | 4–10 次/天 | 【假设】多相睡眠结构 |
 | 每日进食次数 | 4–10 次（少量多餐模式） | 【文献分歧】见 §4.2 |
 | 每日总水摄入 | 23–51 ml/kg/天 | 【实测/综述】2026 *J Anim Sci* scoping review |
-| 每日尿量 | 10–20 ml/kg/天 | 【指南】Merck |
+| 每日尿量 | 正常水合时落在 10–20 ml/kg/天（`URINE_NOMINAL_ML_PER_KG_DAY`） | 【指南】Merck；调节边界 5–30 为【假设】，越界需在调试输出标注 |
+| 体水漂移 | 30 天内 `body_water_ml` 无单调趋势，且恒在 0.5–1.1× 正常值内 | §4.3.4 的无漂移性质 |
 | 每日排尿次数 | 2–4 次 | 【假设】未取得权威原文 |
 | 每日排便次数 | 1–2 次 | 【假设】同上 |
 | 活跃行为占全天比例 | 2.7–3.9% | 【实测】*Sensors* 2024（仅"活跃行为"，不含进食/梳理/静卧） |
@@ -3946,12 +4373,17 @@ fn hungry_cat_goes_to_food_but_not_immediately() {
 
 | 测试 | 内容 |
 | --- | --- |
-| 生命周期覆盖 | 遍历 `BehaviorKind` 全集，断言每个行为都能进入 Start → Main → Finish，且 Finish 后触发决策点 |
-| 打断覆盖 | 每个行为在 Main 阶段被 L0/L1 事件打断后，意图入栈；恢复后从上一个 `SubPhase` 继续 |
-| 最长时长 | 每个行为到达 `max_until` 后强制进入 Finish（防卡死） |
-| 进度停滞 | 构造 progress 不变 30 s，断言强制结束并重决策 |
-| SubPhase 覆盖 | `SubPhase` 枚举中的每个阶段至少被一个测试覆盖（防止"只在文档里存在"） |
-| 动画映射覆盖 | `BehaviorKind` × `SubPhase` 的每个组合在 §14.4.1 映射表中都有对应姿态（静态检查 + 渲染测试） |
+| **分类完整性** | 遍历 `BehaviorKind` 全集，断言每个行为恰好属于 §16.5.1 四类之一，且 `lifecycle` 与查表一致 |
+| **阶段合法性** | 对每个行为，断言其 `phase` 只会取该类允许的阶段（Finite: Start/Main/Finish；Continuous: Enter/Sustain/Exit；Instant: React；External: Begin/Sustain2/End/Recovery） |
+| **有限行为生命周期** | 每个 Finite 行为都能走完 Start → Main → Finish，Finish 后触发决策点；到达 `max_until` 强制进入 Finish |
+| **持续状态** | Sleep/Rest/Idle/Hide 可长期维持（> 1 h 模拟时间）且无 `max_until` 依赖；Sleep 单次上限 4 h 后自然醒 |
+| **瞬时反应** | Startle 时长固定在 0.3–2 s，结束后立即重决策，且不可被打断 |
+| **外部约束** | BeingPetted/BeingHeld/BeingDragged 必须经 `Recovery`（BeingPutDown/抖毛）才回到决策点；结束时无行为状态突变 |
+| **打断与恢复** | Finite 行为被 L0/L1 打断后意图入栈，恢复后从上一个 `SubPhase` 继续；Continuous 被打断后**不入栈**、直接重评估 |
+| **合法组合覆盖** | 对 §16.5.2 合法组合表中的每一项：① `Behavior::begin` 成功；② 存在对应执行逻辑；③ §14.4.1 中有姿态映射 |
+| **非法组合拒绝** | 属性测试：`BehaviorKind × SubPhase` 笛卡尔积**减去**合法集合，逐项断言 `begin` 返回 `IllegalCombination` |
+| **新增行为门禁** | 覆盖测试统计 `BehaviorKind` 数量；若新增行为未同步更新 §6.3 / §16.5.2 / §14.4.1 / §23，CI 失败 |
+| **进度停滞** | 构造 progress 不变 30 s，断言强制结束并重决策 |
 
 ### 22.11 命令审计测试
 
@@ -4026,7 +4458,7 @@ fn hungry_cat_goes_to_food_but_not_immediately() {
 | **不包含** | 真实空间、边界、障碍物、寻路、路径重规划、布局编辑、渲染、窗口、离线结算、建窝的完整流程（仅保留枚举与接口）。 |
 | **涉及模块** | clock、body、health、emotion、bond、personality、memory、utility、decision、behaviors/*、snapshot、params、MockWorld |
 | **前置条件** | 阶段零 |
-| **验收标准** | ① §16.11 的 8 项闭环全部可验证（尤其第 8 项：完整如厕流程 + 脏盆犹豫/拒用/盆外排泄）；② 7 天游戏时间统计回归落在 §22.4 区间；③ 生理不变量（§4.12）全部通过；④ 频率无关性（dt=200ms vs 2s）差异 < 1%；⑤ 场景测试（饥饿→进食、疲劳→睡眠、排泄→如厕、碗空→不产生进食候选）通过；⑥ 相同种子完全可复现；⑦ 每个行为都有 Start/Main/Finish 且可被打断与恢复（行为生命周期覆盖测试）。 |
+| **验收标准** | ① §16.11 的 8 项闭环全部可验证（尤其第 8 项：完整如厕流程 + 脏盆犹豫/拒用/盆外排泄）；② 7 天游戏时间统计回归落在 §22.4 区间；③ 生理不变量（§4.12）全部通过；④ 频率无关性（dt=200ms vs 2s）差异 < 1%；⑤ 场景测试（饥饿→进食、疲劳→睡眠、排泄→如厕、碗空→不产生进食候选）通过；⑥ 相同种子完全可复现；⑦ 行为生命周期四类（§16.5.1）分类完整、阶段合法、可被打断与恢复；⑧ §16.5.2 合法组合全覆盖、非法组合全部被拒绝（§22.10）。 |
 | **自动化测试** | 单元 + 属性（不变量）+ 场景（DSL）+ 7 天分布回归 + 快照往返 + 行为生命周期覆盖 + 记忆案例（§16.10 玩具关联）。 |
 | **性能要求** | 24 h 游戏时间加速模拟 < 3 s（单核）；P99 tick < 0.5 ms。 |
 
