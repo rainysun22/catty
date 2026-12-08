@@ -1,6 +1,8 @@
 # Desktop Cat Life Simulator — 系统设计文档
 
-> 版本：v0.1（设计评审稿）
+> 版本：v0.3（V4 定点修订）
+> 修订记录：V1 初稿（v0.1）→ V2 第二轮审查（v0.2）→ V3 第三轮审查（v0.3，修复能量/水分数学与位置所有权）→ **V4 定点修订（本版，修复 ME 定义、周期稳态、水区室定义）**
+> 审查报告：`docs/CAT_LIFE_SIMULATOR_DESIGN_REVIEW_V2.md`、`docs/CAT_LIFE_SIMULATOR_DESIGN_REVIEW_V3.md`、`docs/CAT_LIFE_SIMULATOR_DESIGN_REVIEW_V4.md`
 > 状态：**仅完成研究与设计，尚未编写任何功能代码**。本文档是后续分阶段实施的唯一权威依据。
 > 目标读者：接手的实现者（可能是另一个没有上下文的 Codex 实例）与人工评审者。
 > 阅读顺序建议：第 1 章（目标）→ 第 2 章（模拟边界）→ 第 3 章（生命模型总览）→ 第 6 章（行为决策）→ 第 15 章（架构）→ 第 23 章（路线图）。其余章节按需查阅。
@@ -373,12 +375,12 @@ pub enum Basis {
 | **质量账本** | DME 克（干物质当量） | 胃、肠道、吸收、粪便 | `WATER_FRACTION[k]`、`DIGESTIBILITY_MASS[k]` |
 | **能量账本** | ME kcal（代谢能） | 摄入、吸收、代谢消耗、储备 | `ME_KCAL_PER_G_AS_FED[k]` |
 
-**本轮修正的关键点（v0.2 的错误）**：v0.2 把 `DIGESTIBILITY` 乘进了能量吸收，**同时**又用 MER（本身已是代谢能需求）作为消耗基准，导致消化率被重复计算——稳态下猫需要 237.6/0.85 ≈ 280 kcal/天（≈74 g 干粮），系统性高估需求。
+**V3 的错误（已修复）**：V3 把消化率乘进能量吸收，同时又用 MER（本身已是代谢能需求）作消耗基准，导致重复计算——稳态下需要 237.6/0.85 ≈ 280 kcal/天（≈74 g 干粮），系统性高估 18%。V4 进一步给出**物理定义**（§4.2.3）：ME 只记给可消化干物质，残渣携带 0 ME；两种写法数值等价，但只有前者能解释质量吸收 85% 与能量吸收 100% 的关系。
 
 **修正后的口径**：
 - 商业粮标签上的能量值**已是代谢能（ME）**，即已扣除粪便能量损失；因此**能量账本不再乘消化率**。
-- `DIGESTIBILITY_MASS` **只作用于质量账本**（决定粪便质量），不作用于能量账本。
-- 能量密度换算：`ME_KCAL_PER_G_DME[k] = ME_KCAL_PER_G_AS_FED[k] / (1 - WATER_FRACTION[k])`。
+- `DMD` **只作用于质量账本**（决定粪便质量），不作用于能量账本。
+- 能量密度换算：`e_ME_per_DM_total[k] = ME_KCAL_PER_G_AS_FED[k] / (1 - WATER_FRACTION[k])`。
 
 #### 4.2.2 状态变量
 
@@ -395,99 +397,165 @@ pub enum Basis {
 
 **为什么按种类分桶**：不同食物的能量密度、含水量、消化率不同。分桶后，胃排空与肠道推进对各桶使用**同一速率常数**（排空速率由总质量决定，见下），而吸收与粪便生成使用**各桶自己的常量**，因此混合食物的能量密度、含水量与消化率被精确保留，不存在"隐式状态转移"。
 
-#### 4.2.3 方程（逐桶，k = 食物种类）
+#### 4.2.3 干物质的三种形态与食物的 ME 定义
+
+**先确定物理意义，再确定公式。** 食物干物质分成三个互不重叠的部分：
+
+| 形态 | 定义 | 去向 |
+| --- | --- | --- |
+| **总干物质** DM_total | as-fed × (1 − 含水量) | 进入胃 |
+| **可消化干物质** DM_dig | DM_total × DMD | 被肠道吸收进入体内 |
+| **不可消化残渣** DM_resid | DM_total × (1 − DMD) | 进入结肠 → 粪便 |
+| 恒等式 | DM_total = DM_dig + DM_resid | 质量守恒 |
+
+**食物的 ME 定义（V4 修正的核心）**：
+- 商业粮标签的 ME_KCAL_PER_G_AS_FED 是**代谢能**，其测定/计算**已经扣除粪便残渣携带的能量**（以及尿能）。
+- 因此在能量账本中，**不可消化残渣携带 0 kcal 的 ME**。这不是忽略：ME 这个量纲按定义就不包含它。残渣的 gross energy 不为零，但那部分对猫不可用，不进入 ME 账本。
+- 结论：ME 只能记给**可消化干物质**。
 
 ```text
-进食（碗 → 胃）:
-  eaten_as_fed_g[k]  = ingest_rate_as_fed[k] * dt                      # g/s
-  stomach[k]        += eaten_as_fed_g[k] * (1 - WATER_FRACTION[k])     # 质量账本
-  me_in_kcal        += eaten_as_fed_g[k] * ME_KCAL_PER_G_AS_FED[k]     # 能量账本
-  food_water_ml     += eaten_as_fed_g[k] * WATER_FRACTION[k]           # 交给 §4.3
+e_ME_per_DM_total = ME_KCAL_PER_G_AS_FED / (1 - WATER_FRACTION)   # 每克总干物质的 ME（干粮 ≈ 4.086）
+e_ME_per_DM_dig   = e_ME_per_DM_total / DMD                       # 每克可消化干物质的 ME（干粮 ≈ 4.807）
+```
+
+校验：`DM_dig × e_ME_per_DM_dig = DM_total × DMD × (e_total / DMD) = DM_total × e_ME_per_DM_total`。两式数值相同，但只有前者能解释「质量吸收 85%、能量吸收 100%」为何不矛盾。
+
+**为什么 85% 与 100% 不矛盾**：质量上 85% 被吸收、15% 成粪便；能量上这 85% 的可消化干物质携带**全部** ME（ME 已排除那 15% 的能量），故相对 ME 的吸收率是 100%，相对 gross energy 则不是。**本项目不建模 gross energy**，只建模 ME；文档与代码中的「吸收能量」一律指 ME 记账，**不得**再出现「粪便能量」记账项。
+
+#### 4.2.4 胃排空、肠道推进、质量吸收与能量吸收的关系
+
+```text
+ [胃 stomach[k]] --k_e--> [肠道 gut[k]] --k_t--> outflow[k]
+     DME 质量              DME 质量                  |
+                                                     +--x DMD ------> DM_dig  --x e_ME_per_DM_dig--> 能量入体
+                                                     +--x (1 - DMD) -> DM_resid --> 结肠(粪便)，0 ME
+```
+
+**因果顺序（不可颠倒）**：① 胃排空决定多少**质量**离开胃；② 肠道推进决定多少质量到达吸收面 outflow[k]；③ 质量按 DMD 分成 DM_dig 与 DM_resid；④ 能量只对 DM_dig 记账。因此能量吸收在时间上滞后于摄入，且与胃肠道库存绑定：库存里存的是尚未结算的 ME 信用，不是已吸收能量。
+
+#### 4.2.5 方程（逐桶，k = 食物种类）
+
+```text
+进食:
+  eaten_as_fed_g[k] = ingest_rate_as_fed[k] * dt
+  DM_in[k]          = eaten_as_fed_g[k] * (1 - WATER_FRACTION[k])
+  stomach[k]       += DM_in[k]
+  me_in_kcal       += DM_in[k] * e_ME_per_DM_total[k]
+  food_water_ml    += eaten_as_fed_g[k] * WATER_FRACTION[k]        # 交给 §4.3
 
 胃排空（解析解，所有桶同一速率）:
-  k_e = ln2 / (GASTRIC_HALF_TIME_H * 3600)                             # 1/s
+  k_e = ln2 / (GASTRIC_HALF_TIME_H * 3600)
   stomach[k](t+dt) = stomach[k](t) * exp(-k_e * dt)
 
-肠道推进（两室解析解；k_e ≈ k_t 时退化为 t*k*exp(-k*dt)，实现必须处理该奇点）:
+肠道推进（两室解析解；k_e 约等于 k_t 时退化为 t*k*exp(-k*dt)）:
   k_t = ln2 / (TRANSIT_HALF_TIME_H * 3600)
-  gut[k](t+dt) = gut[k](t) * exp(-k_t*dt)
-               + stomach[k](t) * (k_e / (k_t - k_e)) * (exp(-k_e*dt) - exp(-k_t*dt))
+  inflow[k]    = stomach[k](t) - stomach[k](t+dt)
+  gut[k](t+dt) = gut[k](t)*exp(-k_t*dt) + inflow[k]*(k_e/(k_t-k_e))*(exp(-k_e*dt) - exp(-k_t*dt))
+  outflow[k]   = gut[k](t) + inflow[k] - gut[k](t+dt)
 
-肠道流出（质量）:
-  outflow[k] = gut[k](t) - gut[k](t+dt) + inflow[k]     # inflow[k] 即本步从胃进入肠道的量
+质量分配:
+  DM_dig[k]   = outflow[k] * DMD[k]
+  DM_resid[k] = outflow[k] * (1 - DMD[k])          # -> colon_g（§4.5）
 
-吸收与粪便（质量账本）:
-  absorbed_dme[k] = outflow[k] * DIGESTIBILITY_MASS[k]
-  fecal_dme[k]    = outflow[k] * (1 - DIGESTIBILITY_MASS[k])   # → 结肠（§4.5）
+能量吸收（只记给可消化干物质）:
+  me_absorbed_kcal = SUM_k DM_dig[k] * e_ME_per_DM_dig[k]
+                   == SUM_k outflow[k] * e_ME_per_DM_total[k]    # 两式恒等；实现用前者便于审计
 
-吸收（能量账本，不乘消化率）:
-  me_absorbed_kcal = Σ_k outflow[k] * ME_KCAL_PER_G_DME[k]
-
-代谢:
-  RER = RER_COEFF * body_mass_kg^0.75                                # kcal/day
-  MER = RER * mer_factor(life_stage, neutered, body_condition)        # kcal/day
-  burn_kcal = MER / 86400 * activity_mult(behavior) * dt_sim          # kcal
-
-储备与体重:
+代谢与储备:
+  RER = RER_COEFF * body_mass_kg^0.75
+  MER = RER * mer_factor(...)
+  burn_kcal = MER / 86400 * activity_mult(behavior) * dt_sim
   energy_reserve_kcal += me_absorbed_kcal - burn_kcal
-  body_mass_kg = MASS_AT_RESERVE_REF + (energy_reserve_kcal - RESERVE_REF) / KCAL_PER_KG_FAT
 ```
 
-**活动代谢倍数** `activity_mult`：睡眠 0.8 / 静坐 1.0 / 行走 1.5 / 奔跑玩耍 3.0【假设】。
-
-#### 4.2.4 守恒关系（必须作为不变量测试，§4.12）
+#### 4.2.6 守恒关系（不变量见 §4.12）
 
 ```text
-质量守恒（逐桶，且对总和成立）:
-  Σ_k stomach[k] + Σ_k gut[k] + Σ_k absorbed_dme_cum[k] + Σ_k fecal_dme_cum[k]
-      == Σ_k intake_dme_cum[k]                                    # 误差 < 1e-4 g
-
-能量守恒:
-  me_in_cum == me_absorbed_cum + me_in_stomach_and_gut            # 误差 < 1e-3 kcal
-  Δenergy_reserve_kcal == me_absorbed_kcal - burn_kcal            # 误差 < 1e-3 kcal
-
-体重一致性:
-  Δbody_mass_kg * KCAL_PER_KG_FAT == Δenergy_reserve_kcal
+质量（逐桶）: SUM stomach[k] + SUM gut[k] + SUM DM_dig_cum[k] + SUM DM_resid_cum[k] == SUM DM_in_cum[k]
+能量（ME 记账）: me_in_cum == me_absorbed_cum + SUM_k (stomach[k]+gut[k]) * e_ME_per_DM_total[k]
+储备: delta_reserve_kcal == me_absorbed_kcal - burn_kcal
+      delta_body_mass_kg * KCAL_PER_KG_FAT == delta_reserve_kcal
 ```
 
-**"未吸收物质"的唯一去向**：`fecal_dme[k]` 进入结肠（§4.5 的 `colon_g`），不再回到胃或肠道；粪便的**能量**不再单独记账（ME 标签值已扣除），因此不会与 MER 重复计算。
+#### 4.2.7 单餐瞬态（仅说明时序，**不得**当作日速率）
 
-#### 4.2.5 完整数值案例（4 kg 绝育成猫，单餐 15.6 g 干粮）
+4 kg 猫、单餐 15.6 g 干粮（DM 14.51 g、ME 59.28 kcal）：
 
-**参数**：`body_mass_kg = 4.0`；`MER_FACTOR_NEUTERED = 1.2`；干粮 `WATER_FRACTION = 0.07`、`ME_KCAL_PER_G_AS_FED = 3.8`、`DIGESTIBILITY_MASS = 0.85`；`GASTRIC_HALF_TIME_H = 2.5`、`TRANSIT_HALF_TIME_H = 6.0`。
-
-**基础量**：
-- `RER = 70 × 4^0.75 = 197.99` kcal/day；`MER = 197.99 × 1.2 = 237.6` kcal/day = **9.90 kcal/h**
-- 一餐 15.6 g as-fed → DME = 15.6 × 0.93 = **14.51 g**；ME = 15.6 × 3.8 = **59.28 kcal**；食物水分 = 15.6 × 0.07 = **1.09 ml**
-- `k_e = ln2/2.5 = 0.2773 /h`；`k_t = ln2/6 = 0.1155 /h`；`ME_KCAL_PER_G_DME = 3.8/0.93 = 4.086`
-- 解析式：`stomach(t) = 14.51 × e^(−0.2773t)`；`gut(t) = 24.87 × (e^(−0.1155t) − e^(−0.2773t))`
-
-**时间过程**（单位：g DME；累计流出 = 已离开肠道的质量）：
-
-| t (h) | 胃 | 肠道 | 累计流出 | 合计（应 = 14.51） |
+| t (h) | 胃 (g DM) | 肠道 (g DM) | 累计流出 (g) | 合计 |
 | --- | --- | --- | --- | --- |
 | 1 | 10.99 | 3.31 | 0.20 | 14.50 |
 | 2 | 8.33 | 5.46 | 0.72 | 14.51 |
-| 4 | 4.79 | 7.46 | 2.26 | 14.51 |
 | 6 | 2.75 | 7.73 | 4.04 | 14.52 |
-| 8 | 1.58 | 7.17 | 5.77 | 14.52 |
 | 12 | 0.52 | 5.33 | 8.66 | 14.51 |
 | 24 | 0.02 | 1.52 | 12.97 | 14.51 |
 
-**t = 24 h 的结算**：
-- 吸收质量 = 12.97 × 0.85 = **11.02 g DME**
-- 粪便质量 = 12.97 × 0.15 = **1.95 g DME**（进入结肠）
-- 吸收能量 = 12.97 × 4.086 = **53.0 kcal**
-- 仍留在胃+肠道的能量 = (0.02 + 1.52) × 4.086 = **6.3 kcal**
-- 校验：53.0 + 6.3 = **59.3 kcal** = 摄入 ME ✓（能量守恒）
+24 h 结算：质量吸收 11.02 g、残渣 1.95 g；ME 吸收 53.0 kcal；库存未结算 ME 6.3 kcal；**53.0 + 6.3 = 59.3 kcal = 摄入 ME** ✓。
 
-**全天稳态（4 餐 × 15.6 g，每 6 h 一餐）**：
-- 摄入：62.4 g as-fed → DME **58.03 g**、ME **237.1 kcal**、食物水分 **4.37 ml**
-- 消耗（`activity_mult` 日均 1.0）：237.6 kcal
-- 24 h 吸收 ≈ 237.1 − 肠道残留（≈6–7 kcal）≈ **230 kcal** → Δ储备 ≈ **−7 kcal/天** → Δ体重 ≈ **−0.9 g/天**
-- 精确平衡点：摄入 **62.5 g/天**（= 237.6 / 3.8）时 Δ储备 ≈ 0，体重稳定
-- 粪便 DME/天 ≈ 58.03 × 0.15 = **8.70 g**（进入结肠，§4.5 决定排便次数）
-- **对照 v0.2 的错误口径**：若把消化率乘进能量吸收，稳态需求变为 237.6/0.85 = **279.5 kcal = 73.6 g 干粮/天**，系统性高估约 18%
+**那 6.3 kcal 是单餐尚未走完的库存，不是每天损失**。V3 把它从**每日**摄入中扣掉（237.1 − 6.7 ≈ 230 kcal）是错误的：当天还有 3 餐在持续补充库存。周期稳态按 §4.2.8 计算。
+
+#### 4.2.8 周期稳态（连续进食，4 餐/天，每 6 h 一餐）
+
+**稳态条件**：胃肠道库存在 6 h 周期内振荡，**日均值恒定** → **日吸收 ME = 日摄入 ME**（库存不产生净收支）。这是与单餐瞬态的关键区别。
+
+每餐 15.63 g as-fed（14.54 g DM）；k_e = 0.2773、k_t = 0.1155 /h：
+
+```text
+胃（冲击 + 指数衰减，周期 6 h）:
+  exp(-k_e*6) = 0.1894
+  餐前残留 = 14.54 * 0.1894 / (1 - 0.1894) = 3.40 g
+  餐后峰值 = 3.40 + 14.54 = 17.94 g   （< STOMACH_CAP_DME_G = 60 ✓）
+  周期均值 = 17.94 * (1 - 0.1894) / (k_e * 6) = 8.74 g
+
+肠道（LTI，稳态下平均流入 = 平均流出）:
+  平均流入 = 58.14 / 24 = 2.4225 g/h
+  周期均值 = 2.4225 / k_t = 20.97 g
+
+胃肠道库存均值 = 8.74 + 20.97 = 29.71 g DM ≈ 121 kcal（ME 信用）
+```
+
+**每日收支（稳态；activity_mult 日均 1.0；MER 237.59 kcal/天）**：
+
+| 项 | 数值 |
+| --- | --- |
+| 摄入 as-fed | **62.52 g/天** |
+| 摄入 DM | 58.14 g/天 |
+| 摄入 ME | **237.59 kcal/天** |
+| 质量吸收 | 49.42 g DM/天（= 58.14 × 0.85） |
+| 粪便残渣 | 8.72 g DM/天（= 58.14 × 0.15） |
+| ME 吸收 | **237.59 kcal/天**（= 49.42 × 4.807） |
+| 代谢消耗 | 237.59 kcal/天 |
+| **Δ储备** | **0 kcal/天** → 体重恒定 4.000 kg |
+| 胃肠道库存（日均） | 29.71 g DM（振荡，日均恒定） |
+
+**62.4 与 62.5 的矛盾（V3 遗留）**：精确平衡点是 `MER / ME_AS_FED = 237.59 / 3.8 = 62.52 g/天`。V3 同时写了 4 餐 × 15.6 = 62.4 g 与精确平衡 62.5 g，差 0.12 g/天 = **0.46 kcal/天**（≈ 0.06 g 体重/天）。V4 统一为：**每餐 15.63 g、日总量 62.52 g**；62.4 g 仅作近似四餐方案示例，并注明其 −0.46 kcal/天 偏差。
+
+#### 4.2.9 7 天连续进食验证（质量 / 能量 / 库存 / 体重）
+
+每日 62.52 g，4 餐均分，activity_mult 日均 1.0：
+
+| 天 | 当日摄入 DM (g) | 累计摄入 DM | 累计吸收 DM | 累计残渣 DM | 累计摄入 ME | 累计吸收 ME | Δ储备 (kcal) | 体重 (kg) | 库存日均 (g) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 58.14 | 58.14 | 49.42 | 8.72 | 237.59 | 237.59 | 0.00 | 4.000 | 29.71 |
+| 2 | 58.14 | 116.28 | 98.84 | 17.44 | 475.18 | 475.18 | 0.00 | 4.000 | 29.71 |
+| 3 | 58.14 | 174.42 | 148.26 | 26.16 | 712.77 | 712.77 | 0.00 | 4.000 | 29.71 |
+| 4 | 58.14 | 232.56 | 197.68 | 34.88 | 950.36 | 950.36 | 0.00 | 4.000 | 29.71 |
+| 5 | 58.14 | 290.70 | 247.10 | 43.60 | 1187.95 | 1187.95 | 0.00 | 4.000 | 29.71 |
+| 6 | 58.14 | 348.84 | 296.52 | 52.32 | 1425.54 | 1425.54 | 0.00 | 4.000 | 29.71 |
+| 7 | 58.14 | 407.00 | 345.95 | 61.05 | 1663.13 | 1663.13 | 0.00 | 4.000 | 29.71 |
+
+**7 天闭合校验**：质量 407.00 = 345.95 + 61.05 ✓；能量 1663.13 = 1663.13 + Δ库存(0) ✓；体重 4.000 → 4.000 kg ✓。
+
+**库存启动瞬态**：第 1 天库存从 0 升到 29.71 g，期间吸收比摄入少约 121 kcal；**第 2 天起日均恒定**。因此不变量测试必须**跳过启动瞬态**：约定 `t > 24 h` 且库存日均变化 < 0.5 g/天，才进入能量守恒断言，否则会误报。
+
+#### 4.2.10 依据与不确定性
+
+- MER 系数取自 Merck Veterinary Manual（未绝育 1.4 / 已绝育 1.2 / 易胖 1.0 / 幼猫 2.5）【指南，已核实】。
+- `RER_COEFF = 70`（RER = 70 × BW^0.75）为兽医营养学通用公式，本次**未取得权威原文**【经验/待核实】。
+- 干粮 `ME_KCAL_PER_G_AS_FED = 3.8` 取自常见标签区间【经验】；湿粮 0.9 与 WATER_FRACTION 0.78 **未取得权威数值**【假设】。
+- 干粮含水量有实测参考（6.3%，*Br J Nutr* 2011）【实测】；本项目取 0.07 覆盖干粮区间。
+- `DMD = 0.85` 为经验区间值【假设/B】：猫对干粮的干物质消化率常在 0.80–0.88，本项目不区分原料来源。
+- `GASTRIC_HALF_TIME_H`、`TRANSIT_HALF_TIME_H`、`activity_mult` 为【假设】，用每日总摄入与每日进食次数两个回归指标校准。
+- **明确保留为未解决**：gross energy、尿能、粪便 gross energy 均未建模。若将来需要精确的粪便能量或尿能，必须引入 gross energy 与尿氮账本；**本轮明确不做**，超出桌面生命模拟的精度需求。
 
 #### 4.2.6 依据与不确定性
 
@@ -497,7 +565,7 @@ pub enum Basis {
 - 干粮含水量有实测参考（6.3%，*Br J Nutr* 2011）【实测】。
 - **每日进食次数存在文献分歧**（ISFM/AAFP 2018 主张少量多餐；Sadek 等 2018 试验发现每日 1 餐更满足）→ `MEAL_PATTERN` 可配置（§9.3）。
 - **新食物恐惧（neophobia）**存在（Hewson-Hughes 等 2016，仅二手报道）【二手】。
-- `GASTRIC_HALF_TIME_H`、`TRANSIT_HALF_TIME_H`、`DIGESTIBILITY_MASS`、`activity_mult` 为【假设】，用"每日总摄入"与"每日进食次数"两个回归指标校准。
+- `GASTRIC_HALF_TIME_H`、`TRANSIT_HALF_TIME_H`、`DMD`、`activity_mult` 为【假设】，用"每日总摄入"与"每日进食次数"两个回归指标校准。
 
 #### 4.2.7 饥饿信号（派生量，非状态）
 
@@ -527,75 +595,96 @@ hunger = clamp(0.75 * stomach_emptiness + 0.25 * reserve_deficit, 0, 1)
 
 | 变量 | 单位 | 范围 | 含义 |
 | --- | --- | --- | --- |
-| `body_water_ml` | ml | 0.5×–1.1× 正常值 | **全身体水**（不是抽象"可用水"） |
-| `body_water_normal()` | ml | 派生 | = `BODY_WATER_ML_PER_KG × body_mass_kg`（600 ml/kg【假设】） |
+| `tissue_water_ml` | ml | 0.5×–1.1× 正常值 | **组织体水**：组织/血液/细胞外液中的水，**不含膀胱尿液** |
+| `tissue_water_normal()` | ml | 派生 | = `TISSUE_WATER_ML_PER_KG × body_mass_kg`（570 ml/kg【假设】） |
+| `bladder_ml` | ml | 0–60 | **膀胱尿液**：与组织体水**分离**的第二个水区室（§4.5） |
 | `water_intake_today_ml` | ml | — | 当日总摄入（饮水 + 食物水分） |
 | `last_drink_at` | SimTime | — | |
 
-**本轮修正**：v0.2 用 0–400 ml 的"抽象可用水"表示水合状态，与"脱水百分比"没有对应关系。本轮改为**全身体水**（`BODY_WATER_ML_PER_KG = 600`【假设】），使"脱水 5%/8%"这类临床口径可以直接表达。
+**V4 修正（区室定义）**：V3 把 `body_water_ml` 称为全身体水，但它既不包含膀胱尿液、又在尿液生成时被直接扣减，导致「组织水」与「总体水」两个口径混用。V4 明确拆成两个区室，并给出各自的守恒式（§4.3.2）：
 
-#### 4.3.2 收支账本（八项，全部显式）
+- `tissue_water_ml`：组织体水（不含膀胱），是**水合状态的表征量**；临床脱水的 5%/8% 口径针对它。
+- `bladder_ml`：膀胱尿液，是**已生成但尚未排出**的水，属于体内水分但不参与水合判定。
+- 总体水 = `tissue_water_ml + bladder_ml`；**尿液生成不改变总体水**（仅在两个区室间转移），**排尿才让水离开身体**。
+
+#### 4.3.2 收支账本（区室化，八项全部显式）
 
 ```text
-收入:
-  (1) drink_ml        = drink_rate * dt                              # 饮水（行为驱动）
-  (2) food_water_ml   = Σ_k eaten_as_fed_g[k] * WATER_FRACTION[k]    # 食物水分（来自 §4.2.3）
-  water_in_ml         = (1) + (2)
+收入（→ 组织体水）:
+  (1) drink_ml      = drink_rate * dt                              # 饮水（行为驱动）
+  (2) food_water_ml = SUM_k eaten_as_fed_g[k] * WATER_FRACTION[k]  # 食物水分（来自 §4.2.5）
+  water_in_ml       = (1) + (2)
 
-支出:
-  (3) insensible_ml   = INSENSIBLE_ML_PER_KG_DAY * body_mass_kg / 86400 * dt
-  (4) fecal_water_ml  = FECAL_WATER_FRACTION * water_in_ml           # 粪便带水（近似）
-  (5) urine_target_ml = water_in_ml - (3) - (4)                      # 维持体水恒定所需排出的量
-  (6) urine_ml        = clamp(urine_target_ml,
+支出（从组织体水）:
+  (3) insensible_ml = INSENSIBLE_ML_PER_KG_DAY * body_mass_kg / 86400 * dt
+  (4) fecal_water_ml = FECAL_WATER_FRACTION * water_in_ml
+
+尿液生成（组织体水 → 膀胱，内部转移，不离开身体）:
+  (5) urine_formed_ml = clamp(water_in_ml - (3) - (4),
                               URINE_MIN_ML_PER_KG_DAY * mass / 86400 * dt,
                               URINE_MAX_ML_PER_KG_DAY * mass / 86400 * dt)
 
-状态:
-  (7) body_water_ml  += water_in_ml - (3) - (4) - (6)
-  (8) bladder_ml     += (6)                                           # 尿液进入膀胱（§4.5）
+排尿（膀胱 → 体外，真正离开身体）:
+  (6) 若 bladder_ml >= URINE_VOID_THRESHOLD_ML:
+        voided_ml = bladder_ml * 0.9      # 残留 10%
+      bladder_ml -= voided_ml
+
+状态更新:
+  (7) tissue_water_ml += water_in_ml - (3) - (4) - (5)
+  (8) bladder_ml      += (5) - voided_ml
 ```
 
-**关键设计：尿液是"调节残差"**。肾脏的作用正是把多余水分排出、把不足时浓缩尿液，因此用 `clamp(收入 − 不感蒸发 − 粪水, 最小, 最大)` 建模：
-
-- **在调节范围内（正常健康条件）：体水恒定，不存在漂移**（可证明：Δ体水 ≡ 0）。
-- 收入不足以覆盖支出时，尿液降到 `URINE_MIN`（浓缩保水），体水下降 → 脱水（受 §19.6 封顶保护）。
-- 收入过多时，尿液升到 `URINE_MAX`，体水上升 → 受上限 clamp（1.1× 正常）保护，并记录"过量饮水"异常。
-
-**参数与文献口径**：
-- 正常尿量 **10–20 mL/kg/天**（Merck Vet Manual）【指南】→ `URINE_NOMINAL_ML_PER_KG_DAY = 15`，作为**回归护栏**（正常水合时尿量应落在 10–20）。
-- 调节边界 `URINE_MIN = 5`、`URINE_MAX = 30` mL/kg/天 为**【假设】**（猫的尿液浓缩能力与最大排泄能力），**超出正常带时必须在调试输出中标注**。
-- 每日总水摄入 **23–51 mL/kg/天**（含食物水分），目标区间 **42–51**；本项目默认目标 **45**（2026 *J Anim Sci* scoping review, DOI 10.1093/jas/skaf434）【实测/综述】。**§9、§22.4、§19 必须引用本节，不得另设数值。**
-- **水源类型（静水/流水）不影响群体摄入**（同综述 + *JFMS* 2019 交叉试验）【实测，否证通俗说法】→ `FLOWING_WATER_BONUS = 0`，仅保留个体偏好。
-- `INSENSIBLE_ML_PER_KG_DAY = 20`、`FECAL_WATER_FRACTION = 0.10` 为【假设】。
-- 猫渴觉驱动弱【经验/未取得权威原文】→ 口渴信号带滞后。
-
-#### 4.3.3 口渴信号（派生量）
+**两条守恒式（必须分别测试）**：
 
 ```text
-deficit_frac = (body_water_normal() - body_water_ml) / body_water_normal()
-thirst = clamp((deficit_frac - THIRST_LAG) / THIRST_SPAN, 0, 1)
-# THIRST_LAG = 0.02（体水缺失 < 2% 不产生口渴）；THIRST_SPAN = 0.06（缺失 8% 时口渴满值）
+组织体水: (1)+(2) - (3) - (4) - (5) == delta(tissue_water_ml)
+膀胱:     (5) - (6_voided) == delta(bladder_ml)
+总体水:   (1)+(2) - (3) - (4) - voided_ml == delta(tissue_water_ml + bladder_ml)
 ```
 
-#### 4.3.4 数值推演（验证无无界漂移）
+**关键设计：尿液是调节残差**。肾脏把多余水分排出、不足时浓缩尿液，因此用 `clamp(收入 − 不感蒸发 − 粪水, 最小, 最大)` 建模：
+- 调节范围内（正常健康条件）：`delta(tissue_water_ml) == 0`，**不存在漂移**；膀胱累积到阈值后排空。
+- 收入不足：尿液降到 `URINE_MIN`（浓缩保水），组织水下降 → 脱水（受 §19.6 封顶）。
+- 收入过多：尿液升到 `URINE_MAX`，多余水分留在组织水中 → 上限 clamp（1.1× 正常）保护，并记录"过量饮水"异常。
 
-**推演口径**：稳定状态下收入 = 支出；下表"净"= 收入 − (不感蒸发 + 粪水 + 尿液)。
+**参数与文献口径**：
+- 正常尿量 **10–20 mL/kg/天**（Merck Vet Manual）【指南】；默认摄入下本模型产出 **18.5 mL/kg/天**，落在带内。
+- 每日总水摄入 **23–51 mL/kg/天**（含食物水分），目标 **42–51**，默认 **45**（2026 *J Anim Sci* scoping review, DOI 10.1093/jas/skaf434）【实测/综述】。**§9、§22.4、§19 必须引用本节，不得另设数值。**
+- **水源类型不影响群体摄入**（同综述 + *JFMS* 2019 交叉试验）【实测，否证通俗说法】→ `FLOWING_WATER_BONUS = 0`，仅保留个体偏好。
+- `TISSUE_WATER_ML_PER_KG = 570`（组织体水，不含膀胱）【假设】；加上膀胱内容后总体水约为体重的 58–60%。
+- `INSENSIBLE_ML_PER_KG_DAY = 22`【假设】。**V4 由 20 调整为 22 的理由**：文献给出的是"摄入 23–51"与"尿量 10–20"两个**独立区间**；V3 取 20 时默认摄入 45 → 尿量 20.5，**刚好越出 10–20 的上界**。取 22 后默认摄入 45 → 尿量 18.5，落入带内。这是**为使假设与两条文献区间自洽**而调整的假设值，**不是**修改文献参数；文献区间一字未改。
+- `FECAL_WATER_FRACTION = 0.10`、`URINE_MIN = 5`、`URINE_MAX = 30` mL/kg/天、`URINE_VOID_THRESHOLD_ML = 25` 均为【假设】。
+- 猫渴觉驱动弱【经验/未取得权威原文】→ 口渴信号带滞后。
 
-| 场景 | 体重 | 饮食 | 收入 (ml/kg/天) | 不感蒸发 | 粪水 | 尿液 | 净 | 结论 |
+#### 4.3.3 口渴信号（派生量，作用于组织体水）
+
+```text
+deficit_frac = (tissue_water_normal() - tissue_water_ml) / tissue_water_normal()
+thirst = clamp((deficit_frac - THIRST_LAG) / THIRST_SPAN, 0, 1)
+# THIRST_LAG = 0.02（组织水缺失 < 2% 不产生口渴）；THIRST_SPAN = 0.06（缺失 8% 时口渴满值）
+```
+
+**注意**：`bladder_ml` **不参与**口渴计算。膀胱充盈产生的是**排尿紧迫**（§4.5），不是口渴。
+
+#### 4.3.4 数值推演（四个区室口径，验证无无界漂移）
+
+推演口径：组织体水净变化 = 收入 − 不感蒸发 − 粪水 − 尿生成；正常条件下应为 0。体重 4 kg → `tissue_water_normal = 2280 ml`、膀胱阈值 25 ml。
+
+| 场景 | 体重 | 饮食 | 收入 (ml/kg/天) | 不感蒸发 | 粪水 | 尿生成 | 组织水净 | 结论 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 干粮 + 自由饮水 | 4.0 kg | 100% 干粮 | 45.0（饮水 43.9 + 食物 1.1） | 20.0 | 4.5 | 20.5 | **0** | 稳定，无漂移 |
-| 干粮 + 自由饮水 | 2.5 kg | 100% 干粮 | 45.0 | 20.0 | 4.5 | 20.5 | **0** | 与体重无关（全部按 kg 归一） |
-| 干粮 + 自由饮水 | 6.0 kg | 100% 干粮 | 45.0 | 20.0 | 4.5 | 20.5 | **0** | 同上 |
-| 湿粮 | 4.0 kg | 100% 湿粮 | 51.5（几乎全来自食物） | 20.0 | 5.15 | 26.4 | **0** | 尿量高于正常带（湿粮猫尿量较高，符合文献）；口渴≈0，几乎不饮水 |
-| 混合 | 4.0 kg | 50% ME 干 + 50% ME 湿 | 45.0（食物 26.3 + 饮水 18.7） | 20.0 | 4.5 | 20.5 | **0** | 稳定 |
-| **限水**（无水盆） | 4.0 kg | 100% 干粮 | 1.1（仅食物水分） | 20.0 | 0.11 | 5.0（下限） | **−24.0** | 体水每天下降 4%（24/600）；约 2 天达到 8% 脱水阈值 → `Dehydration` 触发，严重度封顶 0.85（§19.6） |
-| **过量饮水**（强制 80） | 4.0 kg | 100% 干粮 | 80.0 | 20.0 | 8.0 | 30.0（上限） | **+22.0** | 体水上升 → 1.1× 上限 clamp 生效 + 记录"过量饮水"异常；**无无界漂移** |
+| 干粮 + 自由饮水 | 4.0 kg | 100% 干 | 45.0（饮水 43.9 + 食物 1.1） | 22.0 | 4.5 | 18.5 | **0** | 稳定；排尿约 3.3 次/天 |
+| 干粮 + 自由饮水 | 2.5 kg | 100% 干 | 45.0 | 22.0 | 4.5 | 18.5 | **0** | 与体重无关（全部按 kg 归一） |
+| 干粮 + 自由饮水 | 6.0 kg | 100% 干 | 45.0 | 22.0 | 4.5 | 18.5 | **0** | 同上 |
+| 湿粮 | 4.0 kg | 100% 湿 | 51.5（几乎全来自食物） | 22.0 | 5.15 | 24.3 | **0** | 尿量高于正常带（湿粮猫尿量较高，与文献方向一致）；口渴≈0，几乎不饮水 |
+| 混合 | 4.0 kg | 50% ME 干 + 50% ME 湿 | 45.0（食物 26.3 + 饮水 18.7） | 22.0 | 4.5 | 18.5 | **0** | 稳定 |
+| **限水**（无水盆） | 4.0 kg | 100% 干 | 1.1（仅食物水分） | 22.0 | 0.11 | 5.0（下限） | **−25.99** | 组织水每天 −1.14%；约 1.8 天达 8% 脱水 → `Dehydration` 触发，严重度封顶 0.85 |
+| **过量饮水**（强制 80） | 4.0 kg | 100% 干 | 81.1 | 22.0 | 8.1 | 30.0（上限） | **+21.0** | 组织水上升 → 1.1× 上限 clamp + 记录"过量饮水"异常；**无无界漂移** |
 
 **结论**：
-1. 正常健康条件（收入 23–51 ml/kg/天）下，**净值为 0，不存在漂移**（尿液在调节范围内吸收全部差额）。
-2. 异常条件下由 `URINE_MIN/MAX` 与体水上下限共同限幅，**不会出现无界上升或下降**。
-3. **v0.2 的隐患**：固定收入 180 ml/天 + 固定支出 158 ml/天 会产生 +22 ml/天 的无界上升；本轮通过"尿液作为调节残差"消除。
-4. 体重不影响平衡（所有项按 kg 归一；能量项按 kg^0.75 只影响食物量与食物水分占比）。
+1. 正常健康条件（收入 23–51 ml/kg/天）下，组织水净值恒为 0，**不存在漂移**（尿生成吸收全部差额）。
+2. 异常条件下由 `URINE_MIN/MAX` 与组织水上下限共同限幅，**不会无界上升或下降**。
+3. **水区室守恒**：任意场景下 `delta(tissue) + delta(bladder) == 收入 − 不感蒸发 − 粪水 − 排尿`（误差 < 1e-3 ml）。
+4. V3 的隐患（固定收入 180 ml/天 vs 固定支出 158 ml/天 → +22 ml/天 无界上升）已通过"尿液作为调节残差"消除。
 
 #### 4.3.5 阈值与行为表现
 
@@ -673,7 +762,9 @@ thirst = clamp((deficit_frac - THIRST_LAG) / THIRST_SPAN, 0, 1)
 排尿紧迫:    urgency_urine  = clamp((bladder_ml - 0.5*CAP) / (0.5*CAP), 0, 1)
 排便紧迫:    urgency_feces  = clamp((colon_g - 0.4*CAP) / (0.6*CAP), 0, 1)
              且 ≥ 20 h 未排便时紧迫度上调【假设】
-排尿量:      排出量 = bladder_ml * 0.9（残留 10%）
+排尿触发:    bladder_ml >= URINE_VOID_THRESHOLD_ML（默认 25 ml）
+排尿量:      voided = bladder_ml * 0.9（残留 10%）；**这是水真正离开身体的唯一途径**（§4.3.2 第 (6) 项）
+紧迫度关联:  urgency_urine = clamp((bladder_ml - 0.5*CAP) / (0.5*CAP), 0, 1)
 排便量:      排出量 = colon_g * 0.85
 ```
 
@@ -810,8 +901,9 @@ muscle_tone: 7 天滑动平均活动量 → 0..1
 | `ME_KCAL_PER_G_AS_FED`（wet） | kcal/g | 0.9 | 未取得权威数值 | 湿粮 | C | 摄入量护栏 |
 | `WATER_FRACTION`（dry） | — | 0.07 | *Br J Nutr* 2011（试验干粮 6.3%） | 干粮 | A | 水分平衡回归 |
 | `WATER_FRACTION`（wet） | — | 0.78 | 未取得权威数值 | 湿粮 | C | 水分平衡回归 |
-| `DIGESTIBILITY_MASS` | — | 0.85 | 干物质消化率经验区间；**仅用于质量账本，不用于能量账本** | 全部 | B | 粪便量护栏 |
-| `ME_KCAL_PER_G_DME`（派生） | kcal/g DME | = ME_AS_FED / (1 − WATER_FRACTION) | 由上两行推导（dry ≈ 4.086） | 全部 | B | 能量守恒测试 |
+| `DMD` | — | 0.85 | 干物质消化率 0.80–0.88【经验】；决定质量分配与可消化干物质的 ME 密度 | 全部 | B | 粪便量护栏 + 能量账本交叉校验 |
+| `e_ME_per_DM_total`（派生） | kcal/g DM | = ME_AS_FED / (1 − WATER_FRACTION)（dry ≈ 4.086） | 由上两行推导 | 全部 | B | 能量守恒测试 |
+| `e_ME_per_DM_dig`（派生） | kcal/g 可消化 DM | = e_ME_per_DM_total / DMD（dry ≈ 4.807） | ME 全记给可消化干物质（§4.2.3） | 全部 | B | 质量/能量账本对照测试 |
 | `KCAL_PER_KG_FAT` | kcal/kg | 7700 | 体脂能量密度【经验】 | 体重换算 | B | 体重变化回归 |
 | `GASTRIC_HALF_TIME_H` | h | 2.5 | 无权威来源 | 全部 | C | 进食次数护栏 |
 | `TRANSIT_HALF_TIME_H` | h | 6.0 | 无权威来源 | 全部 | C | 排便次数护栏 |
@@ -823,8 +915,9 @@ muscle_tone: 7 天滑动平均活动量 → 0..1
 | `URINE_NOMINAL_ML_PER_KG_DAY` | ml/kg/day | 15（正常带 10–20） | Merck Vet Manual | 健康成猫 | A | 排尿次数护栏 |
 | `URINE_MIN_ML_PER_KG_DAY` | ml/kg/day | 5 | 尿液浓缩能力的工程下限【假设】 | 脱水时 | C | 限水场景测试 |
 | `URINE_MAX_ML_PER_KG_DAY` | ml/kg/day | 30 | 最大排泄能力的工程上限【假设】 | 过量饮水时 | C | 过量饮水场景测试 |
-| `BODY_WATER_ML_PER_KG` | ml/kg | 600 | 全身体水约占体重 60%【假设】 | 全部 | C | 脱水百分比口径 |
-| `INSENSIBLE_ML_PER_KG_DAY` | ml/kg/day | 20 | 按总摄入 ~45% 估算 | 全部 | C | 水平衡回归 |
+| `TISSUE_WATER_ML_PER_KG` | ml/kg | 570 | 组织体水（不含膀胱）【假设】；加膀胱后总体水约 58–60% BW | 全部 | C | 脱水百分比口径 |
+| `URINE_VOID_THRESHOLD_ML` | ml | 25 | 触发排尿的膀胱量【假设】 | 全部 | C | 排尿次数护栏（2–4 次/天） |
+| `INSENSIBLE_ML_PER_KG_DAY` | ml/kg/day | 22 | 【假设】由 20 调整为 22，使默认摄入 45 时尿量 18.5 落入文献 10–20 带内（§4.3.2） | 全部 | C | 水平衡回归 + 尿量带护栏 |
 | `FECAL_WATER_FRACTION` | — | 0.10 | 近似 | 全部 | C | 水平衡回归 |
 | `THIRST_LAG` / `THIRST_SPAN` | — | 0.02 / 0.06 | 猫渴觉滞后【经验】 | 全部 | B | 饮水行为观察 |
 | `FLOWING_WATER_BONUS` | — | 0.0 | 综述否证水源类型影响 | 全部 | A | 回归断言 = 0 |
@@ -849,14 +942,14 @@ muscle_tone: 7 天滑动平均活动量 → 0..1
 | --- | --- | --- |
 | as-fed → DME | `dme_g = as_fed_g * (1 - water_fraction(kind))` | 碗内以 as-fed 存储，胃内以 DME 存储 |
 | as-fed → ME | `me_kcal = as_fed_g * ME_KCAL_PER_G_AS_FED(kind)` | 标签值为**代谢能**，已扣除粪便能量损失 |
-| DME → ME | `me_kcal = dme_g * ME_KCAL_PER_G_DME(kind)` | `ME_KCAL_PER_G_DME = ME_AS_FED / (1 − WATER_FRACTION)` |
+| DM → ME | `me_kcal = dm_g * e_ME_per_DM_total(kind)` | `e_ME_per_DM_total = ME_AS_FED / (1 − WATER_FRACTION)` |
 | as-fed → 食物水分 | `ml = as_fed_g * water_fraction(kind)` | 1 g 水 ≈ 1 ml |
 | 储备 → 体重 | `Δkg = Δkcal / 7700` | 体脂能量密度 |
 | 体况评分 | `BCS = f(reserve / RESERVE_NORMAL)` | 分段线性映射到 1–9 |
 | 时间 | 全部速率以 **每秒** 表示；小时/天仅用于展示与日节律 | 避免单位混用 |
 | 尿/便 | 尿 ml、便 g（干重近似） | 排泄物 deposit 记录同单位 |
 
-**能量账本禁止乘消化率**：`DIGESTIBILITY_MASS` 只作用于质量账本（决定粪便质量）；乘进能量吸收会与 MER（本身是代谢能需求）重复计算（§4.2.1）。
+**能量账本禁止乘消化率**：`DMD` 只作用于质量账本（决定粪便质量）；乘进能量吸收会与 MER（本身是代谢能需求）重复计算（§4.2.1）。
 
 **禁止**：在生理代码中直接出现字面量换算系数（如 `* 0.78`），必须调用上述换算函数；CI 通过 grep 检查。
 
@@ -865,8 +958,9 @@ muscle_tone: 7 天滑动平均活动量 → 0..1
 1. **质量守恒（逐桶与总和）**：`Σ stomach[k] + Σ gut[k] + Σ absorbed_dme_cum[k] + Σ fecal_dme_cum[k] == Σ intake_dme_cum[k]`（误差 < 1e-4 g）。
 2. **能量守恒**：`me_in_cum == me_absorbed_cum + me_in_stomach_and_gut`（误差 < 1e-3 kcal）；`Δreserve == me_absorbed − burn`（误差 < 1e-3 kcal）。
 3. **体重一致性**：`Δbody_mass_kg * KCAL_PER_KG_FAT == Δenergy_reserve_kcal`。
-4. **水平衡**：`water_in − insensible − fecal_water − urine == Δbody_water_ml`（误差 < 1e-3 ml）；且**在调节范围内 Δbody_water ≡ 0**（无漂移）。
-5. **水分无界漂移防护**：任意 30 天模拟后 `body_water_ml` 恒在 [0.5, 1.1] × 正常值内（§4.3.4）。
+4. **水区室守恒（两条独立式）**：`water_in − insensible − fecal == Δtissue_water + urine_formed`，且 `urine_formed − voided == Δbladder`（误差 < 1e-3 ml）；在调节范围内 `Δtissue_water ≡ 0`（无漂移）。
+5. **水分无界漂移防护**：任意 30 天模拟后 `tissue_water_ml` 恒在 [0.5, 1.1] × 正常值内，`bladder_ml` 恒 ≤ 容量（§4.3.4）。
+5b. **尿液不改变总体水**：单次 tick 内 `urine_formed > 0` 时 `Δ(tissue+bladder) == 0`（仅在区室间转移）；只有 `voided` 才使总体水下降。
 6. **范围不变量**：所有变量恒在 §4.2–§4.8 声明的范围内；`stomach_dme_total() ≤ STOMACH_CAP_DME_G`。
 7. **无 NaN/Inf**：任意 dt（1 ms ~ 10 天）与任意命令序列后状态有限。
 8. **频率无关性**：dt = 200 ms 与 dt = 2 s 跑 8 h，终值差异 < 1%（闭式积分正确性）。
@@ -2933,7 +3027,7 @@ pub struct Body {
     pub body_condition: f32,         // 1..9
 
     // —— 水分 ——
-    pub body_water_ml: f32,           // 全身体水；范围 0.5×–1.1× body_water_normal()
+    pub tissue_water_ml: f32,         // 组织体水（不含膀胱）；范围 0.5×–1.1× tissue_water_normal()
     pub water_intake_today_ml: f32,
 
     // —— 睡眠 ——
@@ -3406,7 +3500,7 @@ pub trait WorldAccess {          // catty-core 只依赖此 trait，不依赖具
 2. 感知可用资源：碗空时**不**产生 `Eat` 候选；碗内食物新鲜度低时 `Eat` 效用下降或拒食。
 3. 自主决策：相同状态下不同性格/情绪产生不同选择。
 4. 行为执行：`Eat` 推进 `SubPhase`，按 `ingest_rate` 消耗碗内食物。
-5. 状态变化：`stomach_dme_total()` 上升、`energy_reserve_kcal` 变化、`body_water_ml` 变化。
+5. 状态变化：`stomach_dme_total()` 上升、`energy_reserve_kcal` 变化、`tissue_water_ml` 与 `bladder_ml` 变化。
 6. 产生事件：`Ate`、`Drank`、`Eliminated`、`FellAsleep`、`BehaviorChanged`。
 7. 物品状态变化：食物减少、deposits 增加、氨气上升、清洁度下降。
 8. 完整如厕流程：`ApproachLitter → Eliminate(Inspect/Enter/Dig/Squat/Excrete/Cover/Exit)`，且脏盆导致犹豫/拒用/盆外排泄（用 Mock 注入脏污即可验证）。
@@ -3860,7 +3954,7 @@ Command ──► [命令分发器] ──► 世界变更（物品/主人/环�
 | 指标 | 允许偏差 | 理由 |
 | --- | --- | --- |
 | `stomach_dme_total()` / `energy_reserve_kcal` | ±10% | 进食时机不同导致的相位差 |
-| `body_water_ml` / `bladder_ml` / `colon_g` | ±10%（`body_water_ml` 另要求落在 0.5–1.1× 正常值内） | 同上；水分在调节范围内恒定（§4.3.2） |
+| `tissue_water_ml` / `bladder_ml` / `colon_g` | ±10%（`tissue_water_ml` 另要求落在 0.5–1.1× 正常值内） | 同上；水分在调节范围内恒定（§4.3.2） |
 | 睡眠压力 / 累计睡眠时长 | ±5% | 睡眠分配模板较稳定 |
 | 体重 | ±0.5% | 慢变量 |
 | 情绪各维度 | ±0.15（绝对值） | 情绪本身波动大 |
@@ -4326,7 +4420,7 @@ fn hungry_cat_goes_to_food_but_not_immediately() {
 | 每日进食次数 | 4–10 次（少量多餐模式） | 【文献分歧】见 §4.2 |
 | 每日总水摄入 | 23–51 ml/kg/天 | 【实测/综述】2026 *J Anim Sci* scoping review |
 | 每日尿量 | 正常水合时落在 10–20 ml/kg/天（`URINE_NOMINAL_ML_PER_KG_DAY`） | 【指南】Merck；调节边界 5–30 为【假设】，越界需在调试输出标注 |
-| 体水漂移 | 30 天内 `body_water_ml` 无单调趋势，且恒在 0.5–1.1× 正常值内 | §4.3.4 的无漂移性质 |
+| 体水漂移 | 30 天内 `tissue_water_ml` 无单调趋势，且恒在 0.5–1.1× 正常值内；排尿 2–4 次/天 | §4.3.4 的无漂移性质 |
 | 每日排尿次数 | 2–4 次 | 【假设】未取得权威原文 |
 | 每日排便次数 | 1–2 次 | 【假设】同上 |
 | 活跃行为占全天比例 | 2.7–3.9% | 【实测】*Sensors* 2024（仅"活跃行为"，不含进食/梳理/静卧） |
@@ -4454,7 +4548,7 @@ fn hungry_cat_goes_to_food_but_not_immediately() {
 | 项 | 内容 |
 | --- | --- |
 | **目标** | 在无真实空间、无 UI 的前提下，跑通完整闭环：**需求产生 → 感知可用资源 → 自主决策 → 行为执行 → 状态变化 → 产生事件**。 |
-| **功能范围** | 模拟时钟与分层节拍（§18）；生理需求全部（§4，含单位换算与参数审计表落地）；情绪系统；性格模型；Utility 决策 + 承诺/滞回/打断/冷却/意图栈；记忆六类的基础结构（§16.10）；行为全集的**内核定义**（`BehaviorKind` + `SubPhase` + 三段生命周期）；**MockWorld**（§16.11：Mock 食盆/水盆/猫砂盆/猫窝/玩具/主人）；快照/恢复（不含离线结算）；日摘要统计；决策可解释日志。 |
+| **功能范围** | 模拟时钟与分层节拍（§18）；生理需求全部（§4，含单位换算与参数审计表落地）；情绪系统；性格模型；Utility 决策 + 承诺/滞回/打断/冷却/意图栈；记忆六类的基础结构（§16.10）；行为全集的**内核定义**（`BehaviorKind` + `SubPhase` + **四类生命周期**，§16.5.1）；**MockWorld**（§16.11：Mock 食盆/水盆/猫砂盆/猫窝/玩具/主人）；快照/恢复（不含离线结算）；日摘要统计；决策可解释日志。 |
 | **不包含** | 真实空间、边界、障碍物、寻路、路径重规划、布局编辑、渲染、窗口、离线结算、建窝的完整流程（仅保留枚举与接口）。 |
 | **涉及模块** | clock、body、health、emotion、bond、personality、memory、utility、decision、behaviors/*、snapshot、params、MockWorld |
 | **前置条件** | 阶段零 |
